@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "God's Hand Bridge — Phase 1",
+  "version": "0.1.0",
+  "description": "Pairs a user-authorized browser extension with the local God's Hand broker. Phase 1 does not inspect or modify web pages.",
+  "minimum_chrome_version": "120",
+  "permissions": [
+    "storage",
+    "alarms"
+  ],
+  "background": {
+    "service_worker": "service-worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "God's Hand Bridge"
+  },
+  "options_page": "options.html",
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; connect-src 'self' ws://127.0.0.1:*"
+  }
+}

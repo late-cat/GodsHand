@@ -1,0 +1,855 @@
+import { randomUUID } from "node:crypto";
+import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
+import type { Socket } from "node:net";
+import type { Duplex } from "node:stream";
+import {
+  BridgeProtocolError,
+  BRIDGE_PROTOCOL_VERSION,
+  createErrorResponse,
+  createRequest,
+  createSuccessResponse,
+  encodeBridgeMessage,
+  MAX_BRIDGE_MESSAGE_BYTES,
+  parseBridgeMessage,
+  type BridgeMessage,
+  type BridgeRequest,
+  type BridgeResponse,
+} from "./protocol.js";
+import {
+  assertLoopbackHost,
+  chromeExtensionIdFromOrigin,
+  isAllowedOrigin,
+  LOOPBACK_HOST,
+  requirePairingToken,
+  tokensEqual,
+  validateAllowedOrigins,
+} from "./security.js";
+import { WebSocketServer, WebSocket, type RawData } from "ws";
+
+const DEFAULT_HELLO_TIMEOUT_MS = 5_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 2_000;
+const DEFAULT_MAX_CONNECTIONS = 8;
+const DEFAULT_MAX_INFLIGHT_REQUESTS = 8;
+const DEFAULT_MAX_BUFFERED_OUTPUT_BYTES = 256 * 1024;
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 500;
+const MAX_TIMEOUT_MS = 60_000;
+const MAX_SHUTDOWN_TIMEOUT_MS = 5_000;
+const MAX_CONNECTIONS = 128;
+const MAX_INFLIGHT_REQUESTS = 128;
+const MAX_BUFFERED_OUTPUT_BYTES = 4 * 1024 * 1024;
+const SOCKET_CLOSE_GRACE_MS = 100;
+
+const STDERR_LOGGER: Pick<Console, "info" | "warn"> = {
+  info: (...args: unknown[]) => console.error(...args),
+  warn: (...args: unknown[]) => console.error(...args),
+};
+
+export interface BridgeServerOptions {
+  host?: string;
+  port: number;
+  pairingToken: string;
+  allowedOrigins: readonly string[];
+  helloTimeoutMs?: number;
+  requestTimeoutMs?: number;
+  maxConnections?: number;
+  maxInflightRequests?: number;
+  maxBufferedOutputBytes?: number;
+  shutdownTimeoutMs?: number;
+  logger?: Pick<Console, "info" | "warn">;
+}
+
+export interface BridgeHealth {
+  service: "gods-hand-broker";
+  protocolVersion: typeof BRIDGE_PROTOCOL_VERSION;
+  host: typeof LOOPBACK_HOST;
+  port: number;
+  connected: boolean;
+  clientType: "extension" | null;
+  uptimeSeconds: number;
+}
+
+export interface ExtensionPingResult {
+  connected: boolean;
+  roundTripMs?: number;
+  clientTime?: string;
+  nonce?: string;
+  errorCode?: string;
+}
+
+interface PendingRequest {
+  socket: WebSocket;
+  method: BridgeRequest["method"];
+  nonce: string | null;
+  resolve: (payload: Record<string, unknown>) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface ClientConnection {
+  socket: WebSocket;
+  authenticated: boolean;
+  originId: string;
+  clientId: string | null;
+  sessionId: string | null;
+  helloTimer: NodeJS.Timeout;
+  closeTimer: NodeJS.Timeout | null;
+}
+
+export class BridgeRequestError extends Error {
+  public readonly code: string;
+
+  public constructor(code: string, message: string) {
+    super(message);
+    this.name = "BridgeRequestError";
+    this.code = code;
+  }
+}
+
+function rawDataToText(data: RawData): string {
+  if (typeof data === "string") {
+    return data;
+  }
+  if (Buffer.isBuffer(data)) {
+    return data.toString("utf8");
+  }
+  if (Array.isArray(data)) {
+    return Buffer.concat(data).toString("utf8");
+  }
+  return Buffer.from(data).toString("utf8");
+}
+
+function validateTimeout(value: number, name: string, maximum: number): number {
+  if (!Number.isInteger(value) || value < 1 || value > maximum) {
+    throw new Error(`${name} must be an integer between 1 and ${maximum} milliseconds`);
+  }
+  return value;
+}
+
+function validateLimit(value: number, name: string, maximum: number): number {
+  if (!Number.isInteger(value) || value < 1 || value > maximum) {
+    throw new Error(`${name} must be an integer between 1 and ${maximum}`);
+  }
+  return value;
+}
+
+function isIsoTimestamp(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) {
+    return false;
+  }
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) && new Date(timestamp).toISOString() === value;
+}
+
+function isLoopbackPeer(address: string | undefined): boolean {
+  return address === LOOPBACK_HOST || address === `::ffff:${LOOPBACK_HOST}`;
+}
+
+function isSafePingErrorCode(code: string): boolean {
+  return new Set([
+    "EXTENSION_NOT_CONNECTED",
+    "EXTENSION_DISCONNECTED",
+    "EXTENSION_ERROR",
+    "BRIDGE_CLOSED",
+    "BRIDGE_TIMEOUT",
+    "BRIDGE_BUSY",
+    "BRIDGE_REQUEST_FAILED",
+    "RESPONSE_MISMATCH",
+    "OUTPUT_LIMIT",
+  ]).has(code);
+}
+
+function writeJson(response: ServerResponse, statusCode: number, body: unknown): void {
+  const text = JSON.stringify(body);
+  response.statusCode = statusCode;
+  response.setHeader("content-type", "application/json; charset=utf-8");
+  response.setHeader("cache-control", "no-store");
+  response.end(text);
+}
+
+export class BridgeServer {
+  private readonly host: typeof LOOPBACK_HOST;
+  private readonly port: number;
+  private readonly pairingToken: string;
+  private readonly allowedOrigins: readonly string[];
+  private readonly helloTimeoutMs: number;
+  private readonly requestTimeoutMs: number;
+  private readonly maxConnections: number;
+  private readonly maxInflightRequests: number;
+  private readonly maxBufferedOutputBytes: number;
+  private readonly shutdownTimeoutMs: number;
+  private readonly logger: Pick<Console, "info" | "warn">;
+  private startedAt = 0;
+  private readonly httpServer: HttpServer;
+  private readonly webSocketServer: WebSocketServer;
+  private readonly connections = new Map<WebSocket, ClientConnection>();
+  private readonly pending = new Map<string, PendingRequest>();
+  private readonly httpSockets = new Set<Socket>();
+  private activeConnection: ClientConnection | null = null;
+  private boundPort: number | null = null;
+  private started = false;
+  private stopping = false;
+  private pendingUpgrades = 0;
+  private startPromise: Promise<void> | null = null;
+  private closePromise: Promise<void> | null = null;
+
+  public constructor(options: BridgeServerOptions) {
+    const host = options.host ?? LOOPBACK_HOST;
+    assertLoopbackHost(host);
+    if (!Number.isInteger(options.port) || options.port < 0 || options.port > 65_535) {
+      throw new Error("Bridge port must be an integer between 0 and 65535");
+    }
+    this.host = LOOPBACK_HOST;
+    this.port = options.port;
+    this.pairingToken = requirePairingToken(options.pairingToken);
+    this.allowedOrigins = validateAllowedOrigins(options.allowedOrigins);
+    this.helloTimeoutMs = validateTimeout(options.helloTimeoutMs ?? DEFAULT_HELLO_TIMEOUT_MS, "helloTimeoutMs", MAX_TIMEOUT_MS);
+    this.requestTimeoutMs = validateTimeout(options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS, "requestTimeoutMs", MAX_TIMEOUT_MS);
+    this.maxConnections = validateLimit(options.maxConnections ?? DEFAULT_MAX_CONNECTIONS, "maxConnections", MAX_CONNECTIONS);
+    this.maxInflightRequests = validateLimit(
+      options.maxInflightRequests ?? DEFAULT_MAX_INFLIGHT_REQUESTS,
+      "maxInflightRequests",
+      MAX_INFLIGHT_REQUESTS,
+    );
+    this.maxBufferedOutputBytes = validateLimit(
+      options.maxBufferedOutputBytes ?? DEFAULT_MAX_BUFFERED_OUTPUT_BYTES,
+      "maxBufferedOutputBytes",
+      MAX_BUFFERED_OUTPUT_BYTES,
+    );
+    this.shutdownTimeoutMs = validateTimeout(
+      options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS,
+      "shutdownTimeoutMs",
+      MAX_SHUTDOWN_TIMEOUT_MS,
+    );
+    this.logger = options.logger ?? STDERR_LOGGER;
+
+    this.httpServer = createServer((request, response) => this.handleHttpRequest(request, response));
+    this.webSocketServer = new WebSocketServer({
+      noServer: true,
+      maxPayload: MAX_BRIDGE_MESSAGE_BYTES,
+    });
+
+    this.httpServer.on("upgrade", (request, socket, head) => {
+      this.handleUpgrade(request, socket, head);
+    });
+    this.httpServer.on("connection", (socket) => {
+      this.httpSockets.add(socket);
+      socket.once("close", () => this.httpSockets.delete(socket));
+    });
+    this.webSocketServer.on("connection", (socket, request) => {
+      this.handleConnection(socket, request);
+    });
+  }
+
+  public async start(): Promise<void> {
+    if (this.started) {
+      return;
+    }
+    if (this.stopping) {
+      throw new BridgeRequestError("BRIDGE_CLOSED", "bridge is shutting down");
+    }
+    if (this.startPromise) {
+      return this.startPromise;
+    }
+
+    const promise = new Promise<void>((resolve, reject) => {
+      const onError = (error: Error) => {
+        this.httpServer.off("listening", onListening);
+        reject(error);
+      };
+      const onListening = () => {
+        this.httpServer.off("error", onError);
+        const address = this.httpServer.address();
+        if (typeof address !== "object" || address === null) {
+          reject(new Error("Unable to determine bridge listener address"));
+          return;
+        }
+        this.boundPort = address.port;
+        this.started = true;
+        this.startedAt = Date.now();
+        resolve();
+      };
+
+      this.httpServer.once("error", onError);
+      this.httpServer.once("listening", onListening);
+      try {
+        this.httpServer.listen(this.port, this.host);
+      } catch (error) {
+        this.httpServer.off("error", onError);
+        this.httpServer.off("listening", onListening);
+        reject(error instanceof Error ? error : new Error("Unable to start bridge listener"));
+      }
+    });
+    this.startPromise = promise;
+
+    try {
+      await promise;
+      if (!this.stopping) {
+        this.logger.info(`God's Hand bridge listening on ${this.host}:${this.boundPort}`);
+      }
+    } finally {
+      if (this.startPromise === promise) {
+        this.startPromise = null;
+      }
+    }
+  }
+
+  public async close(): Promise<void> {
+    if (this.closePromise) {
+      return this.closePromise;
+    }
+
+    const promise = this.performClose();
+    this.closePromise = promise;
+    return promise;
+  }
+
+  private async performClose(): Promise<void> {
+    this.stopping = true;
+
+    if (this.startPromise) {
+      await this.startPromise.catch(() => undefined);
+    }
+
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new BridgeRequestError("BRIDGE_CLOSED", "bridge is shutting down"));
+    }
+    this.pending.clear();
+
+    const connections = [...this.connections.values()];
+    for (const connection of connections) {
+      clearTimeout(connection.helloTimer);
+      if (connection.closeTimer) {
+        clearTimeout(connection.closeTimer);
+        connection.closeTimer = null;
+      }
+      this.closeSocket(connection.socket, 1001, "bridge shutdown");
+    }
+    this.connections.clear();
+    this.activeConnection = null;
+
+    const webSocketClosed = this.closeWebSocketServer();
+    const httpClosed = this.closeHttpServer();
+    let deadlineTimer: NodeJS.Timeout | null = null;
+    const deadline = new Promise<void>((resolve) => {
+      deadlineTimer = setTimeout(resolve, this.shutdownTimeoutMs);
+    });
+    try {
+      await Promise.race([Promise.all([webSocketClosed, httpClosed]), deadline]);
+    } finally {
+      if (deadlineTimer) {
+        clearTimeout(deadlineTimer);
+      }
+    }
+
+    for (const connection of connections) {
+      this.terminateSocket(connection.socket);
+    }
+    for (const socket of this.httpSockets) {
+      socket.destroy();
+    }
+    this.started = false;
+    this.boundPort = null;
+  }
+
+  private closeWebSocketServer(): Promise<void> {
+    if (!this.started && this.webSocketServer.clients.size === 0) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      try {
+        this.webSocketServer.close(() => resolve());
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  private closeHttpServer(): Promise<void> {
+    if (!this.started) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      try {
+        this.httpServer.close(() => resolve());
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  public health(): BridgeHealth {
+    const connection = this.activeConnection;
+    const connected =
+      !this.stopping &&
+      connection?.authenticated === true &&
+      connection.socket.readyState === WebSocket.OPEN;
+    return {
+      service: "gods-hand-broker",
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      host: this.host,
+      port: this.boundPort ?? this.port,
+      connected,
+      clientType: connected ? "extension" : null,
+      uptimeSeconds: this.startedAt === 0 ? 0 : Math.max(0, Math.floor((Date.now() - this.startedAt) / 1_000)),
+    };
+  }
+
+  public async pingExtension(): Promise<ExtensionPingResult> {
+    const connection = this.activeConnection;
+    if (
+      this.stopping ||
+      !connection?.authenticated ||
+      connection.socket.readyState !== WebSocket.OPEN
+    ) {
+      return { connected: false, errorCode: "EXTENSION_NOT_CONNECTED" };
+    }
+
+    const request = createRequest("ping", { nonce: randomUUID() });
+    const startedAt = Date.now();
+    try {
+      const payload = await this.sendRequest(connection, request);
+      const nonce = typeof payload.nonce === "string" ? payload.nonce : undefined;
+      const clientTime = typeof payload.clientTime === "string" ? payload.clientTime : undefined;
+      const result: ExtensionPingResult = { connected: true };
+      result.roundTripMs = Math.max(0, Date.now() - startedAt);
+      if (nonce !== undefined) {
+        result.nonce = nonce;
+      }
+      if (clientTime !== undefined) {
+        result.clientTime = clientTime;
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof BridgeRequestError) {
+        return {
+          connected: false,
+          errorCode: isSafePingErrorCode(error.code) ? error.code : "BRIDGE_REQUEST_FAILED",
+        };
+      }
+      return { connected: false, errorCode: "BRIDGE_REQUEST_FAILED" };
+    }
+  }
+
+  private handleHttpRequest(request: IncomingMessage, response: ServerResponse): void {
+    if (this.stopping) {
+      writeJson(response, 503, { error: "bridge_shutting_down" });
+      return;
+    }
+    if (!this.isValidHttpHost(request)) {
+      writeJson(response, 400, { error: "invalid_host" });
+      return;
+    }
+
+    if (request.method === "GET" && request.url === "/healthz") {
+      const originHeader = request.headers.origin;
+      if (
+        originHeader !== undefined &&
+        (typeof originHeader !== "string" || !isAllowedOrigin(originHeader, this.allowedOrigins))
+      ) {
+        writeJson(response, 403, { error: "origin_forbidden" });
+        return;
+      }
+      writeJson(response, 200, this.health());
+      return;
+    }
+    writeJson(response, 404, { error: "not_found" });
+  }
+
+  private handleUpgrade(
+    request: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+  ): void {
+    if (this.stopping || !this.started) {
+      this.rejectUpgrade(socket, 503);
+      return;
+    }
+    if (!this.isValidHttpHost(request)) {
+      this.rejectUpgrade(socket, 400);
+      return;
+    }
+    if (request.url !== "/bridge") {
+      this.rejectUpgrade(socket, 404);
+      return;
+    }
+
+    const origin = request.headers.origin;
+    if (typeof origin !== "string" || !isAllowedOrigin(origin, this.allowedOrigins)) {
+      this.rejectUpgrade(socket, 403);
+      return;
+    }
+    if (this.connections.size + this.pendingUpgrades >= this.maxConnections) {
+      this.rejectUpgrade(socket, 503);
+      return;
+    }
+
+    this.pendingUpgrades += 1;
+    try {
+      this.webSocketServer.handleUpgrade(request, socket, head, (client) => {
+        this.pendingUpgrades = Math.max(0, this.pendingUpgrades - 1);
+        if (this.stopping) {
+          this.terminateSocket(client);
+          return;
+        }
+        this.webSocketServer.emit("connection", client, request);
+      });
+    } catch {
+      this.pendingUpgrades = Math.max(0, this.pendingUpgrades - 1);
+      socket.destroy();
+    }
+  }
+
+  private isValidHttpHost(request: IncomingMessage): boolean {
+    const port = this.boundPort;
+    const host = request.headers.host;
+    return (
+      !this.stopping &&
+      this.started &&
+      port !== null &&
+      typeof host === "string" &&
+      host === `${LOOPBACK_HOST}:${port}` &&
+      isLoopbackPeer(request.socket.remoteAddress)
+    );
+  }
+
+  private rejectUpgrade(socket: Duplex, statusCode: number): void {
+    try {
+      socket.write(`HTTP/1.1 ${statusCode} ${statusCode === 403 ? "Forbidden" : statusCode === 503 ? "Service Unavailable" : statusCode === 404 ? "Not Found" : "Bad Request"}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    } catch {
+      // The peer may have already gone away.
+    }
+    socket.destroy();
+  }
+
+  private handleConnection(socket: WebSocket, request: IncomingMessage): void {
+    if (this.stopping || this.connections.size >= this.maxConnections) {
+      this.terminateSocket(socket);
+      return;
+    }
+
+    const origin = request.headers.origin;
+    const originId = typeof origin === "string" ? chromeExtensionIdFromOrigin(origin) : null;
+    if (!originId) {
+      this.terminateSocket(socket);
+      return;
+    }
+
+    let connection: ClientConnection;
+    connection = {
+      socket,
+      authenticated: false,
+      originId,
+      clientId: null,
+      sessionId: null,
+      helloTimer: setTimeout(() => {
+        if (!connection.authenticated) {
+          this.closeConnection(connection, 1008, "hello required");
+        }
+      }, this.helloTimeoutMs),
+      closeTimer: null,
+    };
+    this.connections.set(socket, connection);
+
+    socket.on("message", (data: RawData, isBinary: boolean) => {
+      void this.handleMessage(connection, data, isBinary).catch(() => {
+        this.closeConnection(connection, 1008, "invalid bridge state");
+      });
+    });
+    socket.on("close", () => this.handleClose(connection));
+    socket.on("error", () => this.handleClose(connection));
+  }
+
+  private async handleMessage(connection: ClientConnection, data: RawData, isBinary: boolean): Promise<void> {
+    if (this.stopping || connection.socket.readyState === WebSocket.CLOSED) {
+      return;
+    }
+    if (isBinary) {
+      this.closeConnection(connection, 1003, "text messages only");
+      return;
+    }
+
+    let message: BridgeMessage;
+    try {
+      message = parseBridgeMessage(rawDataToText(data));
+    } catch (error) {
+      const protocolError = error instanceof BridgeProtocolError
+        ? error
+        : new BridgeProtocolError("INVALID_MESSAGE", "invalid bridge message");
+      this.closeConnection(connection, 1007, protocolError.code);
+      return;
+    }
+
+    if (message.kind === "response") {
+      if (!connection.authenticated) {
+        this.closeConnection(connection, 1008, "authentication required");
+        return;
+      }
+      this.handleResponse(connection, message);
+      return;
+    }
+    await this.handleRequest(connection, message);
+  }
+
+  private async handleRequest(connection: ClientConnection, request: BridgeRequest): Promise<void> {
+    if (this.stopping) {
+      this.closeConnection(connection, 1001, "bridge shutdown");
+      return;
+    }
+
+    if (!connection.authenticated) {
+      if (request.method !== "hello") {
+        this.sendErrorAndClose(connection, request, "AUTH_REQUIRED", "hello must be completed first");
+        return;
+      }
+      if (!tokensEqual(this.pairingToken, request.payload.token)) {
+        this.sendErrorAndClose(connection, request, "AUTH_FAILED", "pairing token rejected");
+        return;
+      }
+      if (request.payload.clientId !== connection.originId) {
+        this.sendErrorAndClose(connection, request, "CLIENT_ID_MISMATCH", "client identity rejected");
+        return;
+      }
+
+      const active = this.activeConnection;
+      if (
+        active &&
+        active !== connection &&
+        active.authenticated &&
+        active.socket.readyState !== WebSocket.CLOSED
+      ) {
+        this.sendErrorAndClose(connection, request, "BUSY", "another extension is already connected");
+        return;
+      }
+
+      clearTimeout(connection.helloTimer);
+      connection.authenticated = true;
+      connection.clientId = connection.originId;
+      connection.sessionId = randomUUID();
+      this.activeConnection = connection;
+      this.sendSuccess(connection.socket, request, {
+        protocolVersion: BRIDGE_PROTOCOL_VERSION,
+        sessionId: connection.sessionId,
+        serverName: "gods-hand-broker",
+        capabilities: ["ping", "health"],
+      });
+      return;
+    }
+
+    if (request.method === "ping") {
+      this.sendSuccess(connection.socket, request, {
+        nonce: request.payload.nonce,
+        serverTime: new Date().toISOString(),
+      });
+      return;
+    }
+
+    this.sendErrorAndClose(connection, request, "ALREADY_AUTHENTICATED", "hello is only valid during pairing");
+  }
+
+  private handleResponse(connection: ClientConnection, response: BridgeResponse): void {
+    const pending = this.pending.get(response.id);
+    if (!pending || pending.socket !== connection.socket) {
+      this.rejectPendingForSocket(connection.socket, "RESPONSE_MISMATCH", "bridge response did not match a pending request");
+      this.closeConnection(connection, 1008, "invalid bridge response");
+      return;
+    }
+
+    this.pending.delete(response.id);
+    clearTimeout(pending.timer);
+
+    if (response.method !== pending.method) {
+      pending.reject(new BridgeRequestError("RESPONSE_MISMATCH", "bridge response method does not match request"));
+      this.closeConnection(connection, 1008, "invalid bridge response");
+      return;
+    }
+    if (!response.ok) {
+      pending.reject(new BridgeRequestError("EXTENSION_ERROR", "extension rejected the bridge request"));
+      return;
+    }
+    if (
+      pending.method === "ping" &&
+      (response.payload.nonce !== pending.nonce || !isIsoTimestamp(response.payload.clientTime))
+    ) {
+      pending.reject(new BridgeRequestError("RESPONSE_MISMATCH", "bridge ping response did not match request"));
+      this.closeConnection(connection, 1008, "invalid bridge response");
+      return;
+    }
+    pending.resolve(response.payload);
+  }
+
+  private rejectPendingForSocket(socket: WebSocket, code: string, message: string): void {
+    for (const [id, pending] of this.pending) {
+      if (pending.socket === socket) {
+        clearTimeout(pending.timer);
+        this.pending.delete(id);
+        pending.reject(new BridgeRequestError(code, message));
+      }
+    }
+  }
+
+  private handleClose(connection: ClientConnection): void {
+    clearTimeout(connection.helloTimer);
+    if (connection.closeTimer) {
+      clearTimeout(connection.closeTimer);
+      connection.closeTimer = null;
+    }
+    this.connections.delete(connection.socket);
+    if (this.activeConnection === connection) {
+      this.activeConnection = null;
+    }
+    this.rejectPendingForSocket(
+      connection.socket,
+      "EXTENSION_DISCONNECTED",
+      "extension disconnected",
+    );
+  }
+
+  private sendSuccess(
+    socket: WebSocket,
+    request: Pick<BridgeRequest, "id" | "method">,
+    payload: Record<string, unknown>,
+  ): void {
+    this.send(socket, createSuccessResponse(request, payload));
+  }
+
+  private sendError(
+    socket: WebSocket,
+    request: Pick<BridgeRequest, "id" | "method">,
+    code: string,
+    message: string,
+  ): void {
+    this.send(socket, createErrorResponse(request, code, message));
+  }
+
+  private sendErrorAndClose(
+    connection: ClientConnection,
+    request: Pick<BridgeRequest, "id" | "method">,
+    code: string,
+    message: string,
+  ): void {
+    try {
+      this.sendError(connection.socket, request, code, message);
+    } catch {
+      // The close below still enforces the state transition if the peer is gone.
+    }
+    this.closeConnection(connection, 1008, "bridge request rejected");
+  }
+
+  private send(socket: WebSocket, message: BridgeMessage): void {
+    if (socket.readyState !== WebSocket.OPEN) {
+      throw new BridgeRequestError("EXTENSION_DISCONNECTED", "extension is not ready");
+    }
+
+    const encoded = encodeBridgeMessage(message);
+    const bytes = Buffer.byteLength(encoded, "utf8");
+    if (socket.bufferedAmount + bytes > this.maxBufferedOutputBytes) {
+      throw new BridgeRequestError("OUTPUT_LIMIT", "bridge output buffer is full");
+    }
+    let totalBuffered = bytes;
+    for (const connection of this.connections.values()) {
+      if (connection.socket.readyState === WebSocket.OPEN) {
+        totalBuffered += connection.socket.bufferedAmount;
+      }
+    }
+    if (totalBuffered > this.maxBufferedOutputBytes) {
+      throw new BridgeRequestError("OUTPUT_LIMIT", "bridge output buffer is full");
+    }
+    socket.send(encoded);
+  }
+
+  private closeConnection(connection: ClientConnection, code: number, reason: string): void {
+    clearTimeout(connection.helloTimer);
+    if (connection.socket.readyState === WebSocket.CLOSED) {
+      this.handleClose(connection);
+      return;
+    }
+
+    try {
+      if (connection.socket.readyState === WebSocket.OPEN || connection.socket.readyState === WebSocket.CONNECTING) {
+        connection.socket.close(code, reason);
+      } else if (connection.socket.readyState !== WebSocket.CLOSING) {
+        this.terminateSocket(connection.socket);
+        return;
+      }
+    } catch {
+      this.terminateSocket(connection.socket);
+      return;
+    }
+
+    if (!this.stopping && connection.closeTimer === null) {
+      connection.closeTimer = setTimeout(() => {
+        connection.closeTimer = null;
+        if (connection.socket.readyState !== WebSocket.CLOSED) {
+          this.terminateSocket(connection.socket);
+        }
+      }, SOCKET_CLOSE_GRACE_MS);
+    }
+  }
+
+  private closeSocket(socket: WebSocket, code: number, reason: string): void {
+    if (socket.readyState === WebSocket.CLOSED) {
+      return;
+    }
+    try {
+      if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+        socket.close(code, reason);
+      } else if (socket.readyState !== WebSocket.CLOSING) {
+        this.terminateSocket(socket);
+      }
+    } catch {
+      this.terminateSocket(socket);
+    }
+  }
+
+  private terminateSocket(socket: WebSocket): void {
+    try {
+      if (socket.readyState !== WebSocket.CLOSED) {
+        socket.terminate();
+      }
+    } catch {
+      // The peer is already gone.
+    }
+  }
+
+  private sendRequest(
+    connection: ClientConnection,
+    request: BridgeRequest,
+    timeoutMs = this.requestTimeoutMs,
+  ): Promise<Record<string, unknown>> {
+    if (this.stopping || !connection.authenticated || connection.socket.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new BridgeRequestError("EXTENSION_NOT_CONNECTED", "extension is not ready"));
+    }
+    if (this.pending.size >= this.maxInflightRequests) {
+      return Promise.reject(new BridgeRequestError("BRIDGE_BUSY", "bridge request capacity reached"));
+    }
+
+    const nonce = request.method === "ping" ? request.payload.nonce : null;
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const current = this.pending.get(request.id);
+        if (!current) {
+          return;
+        }
+        this.pending.delete(request.id);
+        current.reject(new BridgeRequestError("BRIDGE_TIMEOUT", "extension did not answer in time"));
+      }, timeoutMs);
+      const pending: PendingRequest = {
+        socket: connection.socket,
+        method: request.method,
+        nonce,
+        resolve,
+        reject,
+        timer,
+      };
+      this.pending.set(request.id, pending);
+      try {
+        this.send(connection.socket, request);
+      } catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(request.id);
+        reject(error instanceof Error ? error : new BridgeRequestError("BRIDGE_REQUEST_FAILED", "unable to send bridge request"));
+      }
+    });
+  }
+}
