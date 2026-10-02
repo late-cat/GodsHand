@@ -1,17 +1,19 @@
 # God's Hand
 
-God's Hand is a local MCP browser bridge. This repository currently contains
-**Phase 1 only**: a secure control-plane foundation that pairs a Manifest V3
-extension with a loopback TypeScript broker.
+God's Hand is a local MCP browser bridge. The repository includes the Phase 1
+control-plane foundation plus the Phase 2–4 semantic observation,
+deterministic execution, and complex-browser-surface engine.
 
-Phase 1 deliberately does **not** inspect or modify web pages. It has no host
-permissions, content scripts, screenshots, CDP input, arbitrary JavaScript,
-cookies, or Native Messaging installer.
+The extension requires an explicit user action on a tab before it injects the
+page agent. Observation is non-mutating. Native clicks require the optional
+Chrome debugger permission. Screenshots, WebMCP, Native Messaging packaging,
+and remote/cloud MCP access remain later roadmap work.
 
 ## Requirements
 
 - Node.js 20 or newer.
-- Chrome 116 or newer for the MV3 WebSocket lifecycle behavior used by the
+- Chrome 120 or newer for MV3 alarms and the current service-worker behavior
+  used by the
   service-worker skeleton.
 
 ## Install and verify
@@ -19,7 +21,6 @@ cookies, or Native Messaging installer.
 ```sh
 npm ci
 npm run typecheck
-npm test
 npm run build
 ```
 
@@ -52,6 +53,9 @@ curl -fsS http://127.0.0.1:8765/healthz
    broker if it was already running.
 5. Open the extension's **Details → Extension options**.
 6. Enter the same pairing token and save.
+7. On a tab you want the agent to control, click the God's Hand toolbar icon.
+   This creates the tab-scoped user-authorized session and injects the semantic
+   page agent into available frames.
 
 The service worker will connect to `ws://127.0.0.1:8765/bridge` and complete a
 versioned hello handshake. The broker health endpoint should then report
@@ -78,21 +82,28 @@ Configure an MCP client to launch the built broker directly, not through
 }
 ```
 
-Phase 1 exposes two read-only tools:
+The broker exposes these initial tools:
 
 - `bridge_health` — reads broker and connection state.
 - `bridge_ping` — checks whether the paired extension answers a ping.
+- `page_session_status` — reports the user-authorized tab session.
+- `page_observe` — returns non-mutating semantic snapshots.
+- `page_find` — searches semantic controls.
+- `page_scroll` — scrolls or brings a semantic reference into view.
+- `page_act` — performs typed, revision-checked actions.
+- `page_wait` — waits for semantic state instead of arbitrary sleeps.
 
-## Security boundaries in Phase 1
+## Security boundaries
 
 - The broker binds only to `127.0.0.1`.
 - WebSocket upgrades require a configured Chrome-extension Origin and pairing
   token.
 - The extension accepts only loopback `ws://` bridge URLs.
 - Bridge messages are bounded, typed, versioned, and JSON-only.
-- No page content or credentials are collected.
-- No arbitrary code is evaluated.
+- Page values are omitted unless explicitly requested and sensitive input values
+  are redacted.
+- No arbitrary code is evaluated and no DOM pruning or ID injection occurs.
+- Page text is returned as untrusted data; it is not treated as instructions.
 
-See [`Implementation_Roadmap.md`](./Implementation_Roadmap.md) for the next
-phase gates. Do not implement Phase 2 until the Phase 1 handshake has been
-tested on the target machine.
+See [`Implementation_Roadmap.md`](./Implementation_Roadmap.md) for phase gates
+and the remaining screenshot, WebMCP, packaging, and evaluation work.

@@ -1,7 +1,19 @@
-export const BRIDGE_PROTOCOL_VERSION = 1 as const;
-export const MAX_BRIDGE_MESSAGE_BYTES = 64 * 1024;
+import type {
+  ActRequest,
+  FindRequest,
+  ObserveRequest,
+  ScrollRequest,
+  WaitCondition,
+  WaitRequest,
+} from "./observation/types.js";
 
-export type BridgeMethod = "hello" | "ping";
+export const BRIDGE_PROTOCOL_VERSION = 1 as const;
+// Semantic snapshots are structured data rather than raw screenshots, but a
+// busy page can still expose hundreds of controls. Keep a bounded one-megabyte
+// envelope so the bridge remains usable without becoming an unbounded pipe.
+export const MAX_BRIDGE_MESSAGE_BYTES = 1024 * 1024;
+
+export type BridgeMethod = "hello" | "ping" | "session_status" | "observe" | "find" | "scroll" | "act" | "wait";
 
 export interface HelloPayload {
   protocolVersion: typeof BRIDGE_PROTOCOL_VERSION;
@@ -15,9 +27,19 @@ export interface PingPayload {
   nonce: string;
 }
 
+export interface SessionStatusPayload {
+  tabId?: number;
+}
+
 export type BridgePayloadByMethod = {
   hello: HelloPayload;
   ping: PingPayload;
+  session_status: SessionStatusPayload;
+  observe: ObserveRequest;
+  find: FindRequest;
+  scroll: ScrollRequest;
+  act: ActRequest;
+  wait: WaitRequest;
 };
 
 export type BridgeRequest<M extends BridgeMethod = BridgeMethod> = M extends BridgeMethod
@@ -65,16 +87,48 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function readString(
-  record: Record<string, unknown>,
-  key: string,
-  maxLength: number,
-): string {
+function readString(record: Record<string, unknown>, key: string, maxLength: number): string {
   const value = record[key];
   if (typeof value !== "string" || value.length === 0 || value.length > maxLength) {
     throw new BridgeProtocolError("INVALID_FIELD", `${key} must be a non-empty string`);
   }
   return value;
+}
+
+function readOptionalString(record: Record<string, unknown>, key: string, maxLength: number): string | undefined {
+  if (!(key in record)) return undefined;
+  const value = record[key];
+  if (typeof value !== "string" || value.length > maxLength) {
+    throw new BridgeProtocolError("INVALID_FIELD", `${key} must be a string of at most ${maxLength} characters`);
+  }
+  return value;
+}
+
+function readOptionalInteger(record: Record<string, unknown>, key: string, min: number, max: number): number | undefined {
+  if (!(key in record)) return undefined;
+  const value = record[key];
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    throw new BridgeProtocolError("INVALID_FIELD", `${key} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function readOptionalBoolean(record: Record<string, unknown>, key: string): boolean | undefined {
+  if (!(key in record)) return undefined;
+  const value = record[key];
+  if (typeof value !== "boolean") {
+    throw new BridgeProtocolError("INVALID_FIELD", `${key} must be boolean`);
+  }
+  return value;
+}
+
+function readEnum<T extends string>(record: Record<string, unknown>, key: string, values: readonly T[]): T | undefined {
+  if (!(key in record)) return undefined;
+  const value = record[key];
+  if (typeof value !== "string" || !values.includes(value as T)) {
+    throw new BridgeProtocolError("INVALID_FIELD", `${key} has an unsupported value`);
+  }
+  return value as T;
 }
 
 function readProtocolVersion(record: Record<string, unknown>): typeof BRIDGE_PROTOCOL_VERSION {
@@ -88,35 +142,30 @@ function readProtocolVersion(record: Record<string, unknown>): typeof BRIDGE_PRO
 }
 
 function readMethod(value: unknown): BridgeMethod {
-  if (value !== "hello" && value !== "ping") {
+  const methods: readonly BridgeMethod[] = ["hello", "ping", "session_status", "observe", "find", "scroll", "act", "wait"];
+  if (typeof value !== "string" || !methods.includes(value as BridgeMethod)) {
     throw new BridgeProtocolError("UNKNOWN_METHOD", "Unknown bridge method");
   }
-  return value;
+  return value as BridgeMethod;
 }
 
 function readHelloPayload(value: unknown): HelloPayload {
-  if (!isRecord(value)) {
-    throw new BridgeProtocolError("INVALID_PAYLOAD", "hello payload must be an object");
-  }
-
+  if (!isRecord(value)) throw new BridgeProtocolError("INVALID_PAYLOAD", "hello payload must be an object");
   const protocolVersion = readProtocolVersion(value);
-  const clientType = value.clientType;
-  if (clientType !== "extension") {
+  if (value.clientType !== "extension") {
     throw new BridgeProtocolError("INVALID_CLIENT", "Only extension clients are supported");
   }
-
   const capabilitiesValue = value.capabilities;
   if (
     !Array.isArray(capabilitiesValue) ||
     capabilitiesValue.length > 32 ||
-    capabilitiesValue.some((capability) => typeof capability !== "string" || capability.length > 64)
+    capabilitiesValue.some((capability) => typeof capability !== "string" || capability.length === 0 || capability.length > 64)
   ) {
     throw new BridgeProtocolError("INVALID_FIELD", "capabilities must be an array of short strings");
   }
-
   return {
     protocolVersion,
-    clientType,
+    clientType: "extension",
     clientId: readString(value, "clientId", 128),
     token: readString(value, "token", 256),
     capabilities: [...capabilitiesValue],
@@ -124,36 +173,170 @@ function readHelloPayload(value: unknown): HelloPayload {
 }
 
 function readPingPayload(value: unknown): PingPayload {
-  if (!isRecord(value)) {
-    throw new BridgeProtocolError("INVALID_PAYLOAD", "ping payload must be an object");
-  }
+  if (!isRecord(value)) throw new BridgeProtocolError("INVALID_PAYLOAD", "ping payload must be an object");
   return { nonce: readString(value, "nonce", 128) };
+}
+
+function readTabContext(value: Record<string, unknown>): { tabId?: number; frameId?: number } {
+  const tabId = readOptionalInteger(value, "tabId", 1, 2_147_483_647);
+  const frameId = readOptionalInteger(value, "frameId", 0, 2_147_483_647);
+  return {
+    ...(tabId === undefined ? {} : { tabId }),
+    ...(frameId === undefined ? {} : { frameId }),
+  };
+}
+
+function readObservePayload(value: unknown): ObserveRequest {
+  if (!isRecord(value)) throw new BridgeProtocolError("INVALID_PAYLOAD", "observe payload must be an object");
+  const query = readOptionalString(value, "query", 256);
+  const role = readOptionalString(value, "role", 64);
+  const limit = readOptionalInteger(value, "limit", 1, 500);
+  const includeOffscreen = readOptionalBoolean(value, "includeOffscreen");
+  const includeValues = readOptionalBoolean(value, "includeValues");
+  return {
+    ...readTabContext(value),
+    ...(query === undefined ? {} : { query }),
+    ...(role === undefined ? {} : { role }),
+    ...(limit === undefined ? {} : { limit }),
+    ...(includeOffscreen === undefined ? {} : { includeOffscreen }),
+    ...(includeValues === undefined ? {} : { includeValues }),
+  };
+}
+
+function readFindPayload(value: unknown): FindRequest {
+  if (!isRecord(value)) throw new BridgeProtocolError("INVALID_PAYLOAD", "find payload must be an object");
+  const query = readString(value, "query", 256);
+  const role = readOptionalString(value, "role", 64);
+  const limit = readOptionalInteger(value, "limit", 1, 100);
+  const includeOffscreen = readOptionalBoolean(value, "includeOffscreen");
+  return {
+    ...readTabContext(value),
+    query,
+    ...(role === undefined ? {} : { role }),
+    ...(limit === undefined ? {} : { limit }),
+    ...(includeOffscreen === undefined ? {} : { includeOffscreen }),
+  };
+}
+
+function readScrollPayload(value: unknown): ScrollRequest {
+  if (!isRecord(value)) throw new BridgeProtocolError("INVALID_PAYLOAD", "scroll payload must be an object");
+  const ref = readOptionalString(value, "ref", 128);
+  const direction = readEnum(value, "direction", ["up", "down", "left", "right"] as const);
+  const amount = readOptionalInteger(value, "amount", 1, 10_000);
+  if (!ref && !direction) throw new BridgeProtocolError("INVALID_FIELD", "scroll requires ref or direction");
+  return {
+    ...readTabContext(value),
+    ...(ref === undefined ? {} : { ref }),
+    ...(direction === undefined ? {} : { direction }),
+    ...(amount === undefined ? {} : { amount }),
+  };
+}
+
+function readWaitCondition(value: unknown): WaitCondition {
+  if (!isRecord(value)) throw new BridgeProtocolError("INVALID_FIELD", "condition must be an object");
+  const kind = readEnum(value, "kind", ["text", "textGone", "url", "refVisible", "refEnabled", "revisionAtLeast", "stable"] as const);
+  if (!kind) throw new BridgeProtocolError("INVALID_FIELD", "condition.kind is required");
+  const conditionValue = readOptionalString(value, "value", 512);
+  const ref = readOptionalString(value, "ref", 128);
+  const revision = readOptionalInteger(value, "revision", 0, Number.MAX_SAFE_INTEGER);
+  const stableMs = readOptionalInteger(value, "stableMs", 50, 30_000);
+  if (["text", "textGone", "url"].includes(kind) && !conditionValue) {
+    throw new BridgeProtocolError("INVALID_FIELD", "condition.value is required");
+  }
+  if (["refVisible", "refEnabled"].includes(kind) && !ref) {
+    throw new BridgeProtocolError("INVALID_FIELD", "condition.ref is required");
+  }
+  if (kind === "revisionAtLeast" && revision === undefined) {
+    throw new BridgeProtocolError("INVALID_FIELD", "condition.revision is required");
+  }
+  return {
+    kind,
+    ...(conditionValue === undefined ? {} : { value: conditionValue }),
+    ...(ref === undefined ? {} : { ref }),
+    ...(revision === undefined ? {} : { revision }),
+    ...(stableMs === undefined ? {} : { stableMs }),
+  };
+}
+
+function readActPayload(value: unknown): ActRequest {
+  if (!isRecord(value)) throw new BridgeProtocolError("INVALID_PAYLOAD", "act payload must be an object");
+  const actionId = readString(value, "actionId", 128);
+  const ref = readString(value, "ref", 128);
+  const kind = readEnum(value, "kind", ["click", "fill", "select", "press", "scroll"] as const);
+  if (!kind) throw new BridgeProtocolError("INVALID_FIELD", "kind is required");
+  const snapshotId = readOptionalString(value, "snapshotId", 128);
+  const revision = readOptionalInteger(value, "revision", 0, Number.MAX_SAFE_INTEGER);
+  const inputMode = readEnum(value, "inputMode", ["native", "logical"] as const);
+  const inputValue = readOptionalString(value, "value", 8_000);
+  const key = readOptionalString(value, "key", 128);
+  const expected = "expected" in value ? readWaitCondition(value.expected) : undefined;
+  if ((kind === "fill" || kind === "select") && inputValue === undefined) {
+    throw new BridgeProtocolError("INVALID_FIELD", `${kind} requires value`);
+  }
+  if (kind === "press" && key === undefined) {
+    throw new BridgeProtocolError("INVALID_FIELD", "press requires key");
+  }
+  return {
+    ...readTabContext(value),
+    actionId,
+    ref,
+    kind,
+    ...(snapshotId === undefined ? {} : { snapshotId }),
+    ...(revision === undefined ? {} : { revision }),
+    ...(inputMode === undefined ? {} : { inputMode }),
+    ...(inputValue === undefined ? {} : { value: inputValue }),
+    ...(key === undefined ? {} : { key }),
+    ...(expected === undefined ? {} : { expected }),
+  };
+}
+
+function readWaitPayload(value: unknown): WaitRequest {
+  if (!isRecord(value)) throw new BridgeProtocolError("INVALID_PAYLOAD", "wait payload must be an object");
+  const timeoutMs = readOptionalInteger(value, "timeoutMs", 50, 30_000);
+  return {
+    ...readTabContext(value),
+    condition: readWaitCondition(value.condition),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+  };
+}
+
+function readSessionStatusPayload(value: unknown): SessionStatusPayload {
+  if (!isRecord(value)) throw new BridgeProtocolError("INVALID_PAYLOAD", "session_status payload must be an object");
+  const tabId = readOptionalInteger(value, "tabId", 1, 2_147_483_647);
+  return tabId === undefined ? {} : { tabId };
+}
+
+function readPayload<M extends BridgeMethod>(method: M, value: unknown): BridgePayloadByMethod[M] {
+  switch (method) {
+    case "hello": return readHelloPayload(value) as BridgePayloadByMethod[M];
+    case "ping": return readPingPayload(value) as BridgePayloadByMethod[M];
+    case "session_status": return readSessionStatusPayload(value) as BridgePayloadByMethod[M];
+    case "observe": return readObservePayload(value) as BridgePayloadByMethod[M];
+    case "find": return readFindPayload(value) as BridgePayloadByMethod[M];
+    case "scroll": return readScrollPayload(value) as BridgePayloadByMethod[M];
+    case "act": return readActPayload(value) as BridgePayloadByMethod[M];
+    case "wait": return readWaitPayload(value) as BridgePayloadByMethod[M];
+  }
 }
 
 function readRequest(value: Record<string, unknown>): BridgeRequest {
   const id = readString(value, "id", 128);
   const method = readMethod(value.method);
-  const payload = method === "hello" ? readHelloPayload(value.payload) : readPingPayload(value.payload);
-
   return {
     kind: "request",
     id,
     method,
-    payload,
+    payload: readPayload(method, value.payload),
   } as BridgeRequest;
 }
 
 function readResponse(value: Record<string, unknown>): BridgeResponse {
   const id = readString(value, "id", 128);
   const method = readMethod(value.method);
-
   if (value.ok === true) {
-    if (!isRecord(value.payload)) {
-      throw new BridgeProtocolError("INVALID_PAYLOAD", "successful response payload must be an object");
-    }
+    if (!isRecord(value.payload)) throw new BridgeProtocolError("INVALID_PAYLOAD", "successful response payload must be an object");
     return { kind: "response", id, method, ok: true, payload: value.payload };
   }
-
   if (value.ok === false && isRecord(value.error)) {
     return {
       kind: "response",
@@ -166,35 +349,23 @@ function readResponse(value: Record<string, unknown>): BridgeResponse {
       },
     };
   }
-
   throw new BridgeProtocolError("INVALID_RESPONSE", "response must contain ok and a valid payload or error");
 }
 
 export function parseBridgeMessage(text: string): BridgeMessage {
-  if (typeof text !== "string") {
-    throw new BridgeProtocolError("INVALID_MESSAGE", "bridge messages must be text");
-  }
+  if (typeof text !== "string") throw new BridgeProtocolError("INVALID_MESSAGE", "bridge messages must be text");
   if (new TextEncoder().encode(text).byteLength > MAX_BRIDGE_MESSAGE_BYTES) {
     throw new BridgeProtocolError("MESSAGE_TOO_LARGE", "bridge message exceeds the size limit");
   }
-
   let parsed: unknown;
   try {
     parsed = JSON.parse(text) as unknown;
   } catch {
     throw new BridgeProtocolError("INVALID_JSON", "bridge message is not valid JSON");
   }
-
-  if (!isRecord(parsed)) {
-    throw new BridgeProtocolError("INVALID_MESSAGE", "bridge message must be an object");
-  }
-
-  if (parsed.kind === "request") {
-    return readRequest(parsed);
-  }
-  if (parsed.kind === "response") {
-    return readResponse(parsed);
-  }
+  if (!isRecord(parsed)) throw new BridgeProtocolError("INVALID_MESSAGE", "bridge message must be an object");
+  if (parsed.kind === "request") return readRequest(parsed);
+  if (parsed.kind === "response") return readResponse(parsed);
   throw new BridgeProtocolError("INVALID_MESSAGE", "bridge message kind is invalid");
 }
 
@@ -206,15 +377,13 @@ export function encodeBridgeMessage(message: BridgeMessage): string {
   return text;
 }
 
-export function createRequest(method: "hello", payload: HelloPayload): BridgeRequest<"hello">;
-export function createRequest(method: "ping", payload: PingPayload): BridgeRequest<"ping">;
-export function createRequest(method: BridgeMethod, payload: HelloPayload | PingPayload): BridgeRequest {
+export function createRequest<M extends BridgeMethod>(method: M, payload: BridgePayloadByMethod[M]): BridgeRequest<M> {
   return {
     kind: "request",
     id: globalThis.crypto.randomUUID(),
     method,
     payload,
-  } as BridgeRequest;
+  } as BridgeRequest<M>;
 }
 
 export function createSuccessResponse(
@@ -229,11 +398,5 @@ export function createErrorResponse(
   code: string,
   message: string,
 ): BridgeErrorResponse {
-  return {
-    kind: "response",
-    id: request.id,
-    method: request.method,
-    ok: false,
-    error: { code, message },
-  };
+  return { kind: "response", id: request.id, method: request.method, ok: false, error: { code, message } };
 }

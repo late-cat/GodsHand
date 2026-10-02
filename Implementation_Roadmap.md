@@ -29,7 +29,7 @@ input.
 - Add a meaningful test and a runnable smoke check for every phase.
 - Do not add browser permissions before the phase that uses them.
 
-## Phase 1 — Secure local foundation (current phase)
+## Phase 1 — Secure local foundation (complete)
 
 ### Goal
 
@@ -68,7 +68,7 @@ extension that can pair with the broker and answer a ping.
 6. The MV3 service worker reconnects after a bridge disconnect.
 7. No Phase 1 code evaluates remote or arbitrary JavaScript.
 
-## Phase 2 — Non-mutating semantic observation
+## Phase 2 — Non-mutating semantic observation (implemented)
 
 - Add content scripts with the minimum host permissions needed for an explicit
   user-granted session.
@@ -81,7 +81,12 @@ extension that can pair with the broker and answer a ping.
 - Add MutationObserver, ResizeObserver, navigation, focus, and visibility
   signals with coalescing and backpressure.
 
-## Phase 3 — Verified deterministic execution
+Current implementation: `src/observation/semantic.ts`, redaction helpers, and
+the bundled `src/extension/page-agent.ts` provide opaque-reference semantic
+projection, shadow-root traversal, actionability state, mutation dirtiness, and
+frame-scoped agent responses.
+
+## Phase 3 — Verified deterministic execution (implemented)
 
 - Implement resolve → prepare → act → verify transactions.
 - Add safe click, fill, select, key, scroll, and wait primitives.
@@ -89,7 +94,11 @@ extension that can pair with the broker and answer a ping.
 - Add stale-reference errors, action IDs, cancellation, and idempotency.
 - Add user confirmation policies for destructive or external side effects.
 
-## Phase 4 — Complex browser surfaces
+Current implementation: typed MCP tools route through revision-aware
+prepare → act → verify flows. Native clicks use a CDP input plan; logical
+actions are explicit and typed rather than arbitrary script execution.
+
+## Phase 4 — Complex browser surfaces (implemented foundation)
 
 - Support same-origin and cross-origin frames with frame-specific agents.
 - Handle OOPIFs through CDP target attachment where permitted.
@@ -98,6 +107,12 @@ extension that can pair with the broker and answer a ping.
   downloads, uploads, popups, and new tabs.
 - Add SPA history-state detection, virtualized-list strategies, lazy loading,
   and semantic wait conditions.
+
+Current implementation: all-frame programmatic injection, frame/document
+identity, nested-frame coordinate accumulation, closed/open shadow-root access,
+OOPIF CDP auto-attach, scroll-into-view, layout hit testing, mutation-aware
+waits, and tab-session teardown are included. Fixture-based regression and
+full WebNavigation integration remain Phase 7 work.
 
 ## Phase 5 — Tiered visual and page-native capabilities
 

@@ -17,7 +17,7 @@
   <body>
     <main>
       <h1>God's Hand Bridge</h1>
-      <p>Phase 1 only establishes a local authenticated connection. It does not read or modify web pages.</p>
+      <p>The extension uses a user-authorized session. Click the toolbar icon on a tab to enable page observation for that tab.</p>
       <p>Extension ID: <strong id="extension-id"></strong></p>
       <form id="settings-form">
         <label for="bridge-url">Broker WebSocket URL</label>
@@ -25,10 +25,8 @@
         <p class="help">Only ws://127.0.0.1:&lt;port&gt;/bridge is accepted. Queries, fragments, credentials, non-numeric hosts, and other paths are rejected.</p>
         <label for="pairing-token">Pairing token</label>
         <input id="pairing-token" name="pairing-token" type="password" autocomplete="new-password">
-        <p id="token-guidance" class="help">The saved token is never shown. Leave this blank to keep it, or enter a replacement token.</p>
+        <p class="help">The saved token is never shown. Leave this blank to keep it, or enter a replacement token.</p>
         <button type="submit">Save settings</button>
-        <button id="connect-button" type="button">Connect / Enable</button>
-        <button id="disconnect-button" type="button">Disconnect / Disable</button>
         <p id="status" role="status" aria-live="polite"></p>
       </form>
     </main>

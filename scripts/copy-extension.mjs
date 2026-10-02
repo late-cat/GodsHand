@@ -1,5 +1,40 @@
-import { mkdir, copyFile } from "node:fs/promises";
+import { mkdir, copyFile, rm } from "node:fs/promises";
+import { build } from "esbuild";
 
+await rm("dist/extension", { recursive: true, force: true });
 await mkdir("dist/extension", { recursive: true });
 await copyFile("extension/manifest.json", "dist/extension/manifest.json");
 await copyFile("extension/options.html", "dist/extension/options.html");
+
+await build({
+  entryPoints: ["src/extension/service-worker.ts"],
+  bundle: true,
+  format: "esm",
+  platform: "browser",
+  target: "chrome120",
+  outfile: "dist/extension/service-worker.js",
+  sourcemap: true,
+  legalComments: "none",
+});
+
+await build({
+  entryPoints: ["src/extension/page-agent.ts"],
+  bundle: true,
+  format: "iife",
+  platform: "browser",
+  target: "chrome120",
+  outfile: "dist/extension/page-agent.js",
+  sourcemap: true,
+  legalComments: "none",
+});
+
+await build({
+  entryPoints: ["src/extension/options.ts"],
+  bundle: true,
+  format: "iife",
+  platform: "browser",
+  target: "chrome120",
+  outfile: "dist/extension/options.js",
+  sourcemap: true,
+  legalComments: "none",
+});

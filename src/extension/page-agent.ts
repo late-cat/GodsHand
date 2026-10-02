@@ -1,0 +1,514 @@
+import { SemanticCollector, SemanticResolutionError } from "../observation/semantic.js";
+import type {
+  ActionRequest,
+  ActionResult,
+  FindOptions,
+  ObserveOptions,
+  SemanticSnapshot,
+  WaitCondition,
+} from "../observation/types.js";
+import type {
+  AgentActPayload,
+  AgentErrorResponse,
+  AgentFindPayload,
+  AgentObservePayload,
+  AgentRequest,
+  AgentResponse,
+  AgentScrollPayload,
+  AgentWaitPayload,
+} from "./agent-protocol.js";
+
+const GLOBAL_KEY = "__godsHandPageAgentV1";
+
+interface NativePoint {
+  x: number;
+  y: number;
+  complete: boolean;
+  framePath: number[];
+}
+
+interface AgentGlobalState {
+  reconnect: () => void;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value as Record<string, unknown>;
+}
+
+function sleep(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+function nextPaint(): Promise<void> {
+  return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+}
+
+function safeString(value: unknown, limit = 256): string | undefined {
+  return typeof value === "string" && value.length <= limit ? value : undefined;
+}
+
+function safeInteger(value: unknown, min: number, max: number): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max ? value : undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseObservePayload(value: unknown): ObserveOptions {
+  if (!isRecord(value)) return {};
+  const result: ObserveOptions = {};
+  const query = safeString(value.query, 256);
+  const role = safeString(value.role, 64);
+  const limit = safeInteger(value.limit, 1, 500);
+  if (query !== undefined) result.query = query;
+  if (role !== undefined) result.role = role;
+  if (limit !== undefined) result.limit = limit;
+  if (typeof value.includeOffscreen === "boolean") result.includeOffscreen = value.includeOffscreen;
+  if (typeof value.includeValues === "boolean") result.includeValues = value.includeValues;
+  return result;
+}
+
+function parseFindPayload(value: unknown): FindOptions {
+  const base = parseObservePayload(value);
+  return {
+    query: base.query ?? "",
+    ...(base.role === undefined ? {} : { role: base.role }),
+    ...(base.limit === undefined ? {} : { limit: base.limit }),
+    ...(base.includeOffscreen === undefined ? {} : { includeOffscreen: base.includeOffscreen }),
+  };
+}
+
+function parseAction(value: unknown): ActionRequest {
+  if (!isRecord(value)) throw new AgentInputError("INVALID_ACTION", "action payload must be an object");
+  const actionId = safeString(value.actionId, 128);
+  const ref = safeString(value.ref, 128);
+  const kind = value.kind;
+  if (!actionId || !ref || !["click", "fill", "select", "press", "scroll"].includes(String(kind))) {
+    throw new AgentInputError("INVALID_ACTION", "actionId, ref, and a supported kind are required");
+  }
+  const snapshotId = safeString(value.snapshotId, 128);
+  const revision = safeInteger(value.revision, 0, Number.MAX_SAFE_INTEGER);
+  const inputMode = value.inputMode === "logical" || value.inputMode === "native" ? value.inputMode : undefined;
+  const action: ActionRequest = {
+    actionId,
+    ref,
+    kind: kind as ActionRequest["kind"],
+    ...(snapshotId === undefined ? {} : { snapshotId }),
+    ...(revision === undefined ? {} : { revision }),
+    ...(inputMode === undefined ? {} : { inputMode }),
+  };
+  const inputValue = safeString(value.value, 8_000);
+  const key = safeString(value.key, 128);
+  const expected = value.expected === undefined ? undefined : parseCondition(value.expected);
+  if (inputValue !== undefined) action.value = inputValue;
+  if (key !== undefined) action.key = key;
+  if (expected !== undefined) action.expected = expected;
+  return action;
+}
+
+function parseCondition(value: unknown): WaitCondition {
+  if (!isRecord(value)) throw new AgentInputError("INVALID_CONDITION", "condition must be an object");
+  const kind = value.kind;
+  if (![
+    "text",
+    "textGone",
+    "url",
+    "refVisible",
+    "refEnabled",
+    "revisionAtLeast",
+    "stable",
+  ].includes(String(kind))) {
+    throw new AgentInputError("INVALID_CONDITION", "condition kind is unsupported");
+  }
+  const condition: WaitCondition = { kind: kind as WaitCondition["kind"] };
+  const conditionValue = safeString(value.value, 512);
+  const ref = safeString(value.ref, 128);
+  const revision = safeInteger(value.revision, 0, Number.MAX_SAFE_INTEGER);
+  const stableMs = safeInteger(value.stableMs, 50, 30_000);
+  if (conditionValue !== undefined) condition.value = conditionValue;
+  if (ref !== undefined) condition.ref = ref;
+  if (revision !== undefined) condition.revision = revision;
+  if (stableMs !== undefined) condition.stableMs = stableMs;
+  return condition;
+}
+
+function nativePointForElement(element: Element): NativePoint {
+  const rects = Array.from(element.getClientRects());
+  const viewportRect = rects.find((rect) => rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.bottom > 0);
+  const rect = viewportRect ?? element.getBoundingClientRect();
+  const localX = Math.min(Math.max(rect.left + Math.min(Math.max(rect.width / 2, 4), Math.max(rect.width - 4, 4)), 1), window.innerWidth - 1);
+  const localY = Math.min(Math.max(rect.top + Math.min(Math.max(rect.height / 2, 4), Math.max(rect.height - 4, 4)), 1), window.innerHeight - 1);
+  let x = localX;
+  let y = localY;
+  const framePath: number[] = [];
+  let currentWindow: Window = window;
+  let complete = true;
+
+  try {
+    while (currentWindow !== currentWindow.top) {
+      const frameElement = currentWindow.frameElement;
+      if (!(frameElement instanceof Element)) {
+        complete = false;
+        break;
+      }
+      const frameRect = frameElement.getBoundingClientRect();
+      x += frameRect.left;
+      y += frameRect.top;
+      const frameIdAttribute = frameElement.getAttribute("data-gods-hand-frame-id");
+      const frameId = frameIdAttribute ? Number(frameIdAttribute) : -1;
+      framePath.push(Number.isInteger(frameId) && frameId >= 0 ? frameId : -1);
+      currentWindow = currentWindow.parent;
+    }
+  } catch {
+    complete = false;
+  }
+
+  return { x, y, complete, framePath: framePath.reverse() };
+}
+
+function hitTestMatches(element: Element, x: number, y: number): boolean {
+  const hit = document.elementFromPoint(x, y);
+  if (!hit) return false;
+  if (hit === element || element.contains(hit)) return true;
+  let root = element.getRootNode();
+  while (root instanceof ShadowRoot) {
+    if (root.host === hit || root.host.contains(hit)) return true;
+    root = root.host.getRootNode();
+  }
+  return false;
+}
+
+function dispatchInputEvents(element: Element, inputType = "insertText"): void {
+  element.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType }));
+  element.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+}
+
+function setEditableValue(element: Element, value: string): void {
+  if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
+    const prototype = element instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
+    if (setter) setter.call(element, value);
+    else element.value = value;
+    dispatchInputEvents(element);
+    return;
+  }
+  if (element instanceof HTMLSelectElement) {
+    element.value = value;
+    dispatchInputEvents(element, "insertReplacementText");
+    return;
+  }
+  if (element instanceof HTMLElement && element.isContentEditable) {
+    element.focus();
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    document.execCommand("insertText", false, value);
+    dispatchInputEvents(element);
+    return;
+  }
+  throw new AgentInputError("NOT_EDITABLE", "target is not an editable control");
+}
+
+function logicalPress(element: Element, key: string): void {
+  element.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, composed: true }));
+  if (key.length === 1) {
+    element.dispatchEvent(new KeyboardEvent("keypress", { key, bubbles: true, composed: true }));
+  }
+  element.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true, composed: true }));
+}
+
+function toAgentError(error: unknown): AgentErrorResponse["error"] {
+  if (error instanceof SemanticResolutionError) return { code: error.code, message: error.message };
+  if (error instanceof AgentInputError) return { code: error.code, message: error.message };
+  return { code: "AGENT_ERROR", message: error instanceof Error ? error.message : "page agent failed" };
+}
+
+export class AgentInputError extends Error {
+  public readonly code: string;
+
+  public constructor(code: string, message: string) {
+    super(message);
+    this.name = "AgentInputError";
+    this.code = code;
+  }
+}
+
+class PageAgentRuntime {
+  private readonly collector = new SemanticCollector();
+  private port: chrome.runtime.Port | null = null;
+  private connectionGeneration = 0;
+
+  public connect(): void {
+    const generation = ++this.connectionGeneration;
+    try {
+      const port = chrome.runtime.connect({ name: "gods-hand-page-agent" });
+      this.port = port;
+      port.onMessage.addListener((message: unknown) => {
+        void this.handleMessage(port, generation, message);
+      });
+      port.onDisconnect.addListener(() => {
+        if (this.port === port) this.port = null;
+      });
+      port.postMessage({
+        type: "ready",
+        url: location.href,
+        title: document.title.slice(0, 200),
+        readyAt: new Date().toISOString(),
+      });
+    } catch {
+      this.port = null;
+    }
+  }
+
+  private async handleMessage(port: chrome.runtime.Port, generation: number, message: unknown): Promise<void> {
+    if (generation !== this.connectionGeneration || this.port !== port || !isRecord(message)) return;
+    if (message.type !== "request" || typeof message.id !== "string" || typeof message.method !== "string") return;
+    const request = message as unknown as AgentRequest;
+    try {
+      const payload = await this.dispatch(request);
+      this.send(port, {
+        type: "response",
+        id: request.id,
+        ok: true,
+        payload: asRecord(payload),
+      });
+    } catch (error) {
+      this.send(port, { type: "response", id: request.id, ok: false, error: toAgentError(error) });
+    }
+  }
+
+  private send(port: chrome.runtime.Port, message: AgentResponse): void {
+    try {
+      port.postMessage(message);
+    } catch {
+      if (this.port === port) this.port = null;
+    }
+  }
+
+  private async dispatch(request: AgentRequest): Promise<Record<string, unknown>> {
+    switch (request.method) {
+      case "observe": {
+        const snapshot = this.collector.observe(parseObservePayload(request.payload));
+        return { snapshot };
+      }
+      case "find": {
+        const snapshot = this.collector.find(parseFindPayload(request.payload));
+        return { matches: snapshot };
+      }
+      case "scroll":
+        return this.scroll(request.payload);
+      case "act_prepare":
+        return this.prepareAction(request.payload);
+      case "act_logical":
+        return this.executeLogicalAction(request.payload);
+      case "act_verify":
+        return this.verifyAction(request.payload);
+      case "wait":
+        return this.wait(request.payload);
+      default:
+        throw new AgentInputError("UNKNOWN_METHOD", "page agent method is unsupported");
+    }
+  }
+
+  private async scroll(payload: unknown): Promise<Record<string, unknown>> {
+    if (!isRecord(payload)) throw new AgentInputError("INVALID_SCROLL", "scroll payload must be an object");
+    const request = payload as AgentScrollPayload;
+    const ref = safeString(request.ref, 128);
+    const snapshotId = safeString(request.snapshotId, 128);
+    const revision = safeInteger(request.revision, 0, Number.MAX_SAFE_INTEGER);
+    if (ref) {
+      const resolved = this.collector.resolve(ref, snapshotId, revision);
+      resolved.element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" as ScrollBehavior });
+    } else {
+      const direction = request.direction;
+      const amount = safeInteger(request.amount, 1, 10_000) ?? 600;
+      if (!direction) throw new AgentInputError("INVALID_SCROLL", "direction or ref is required");
+      window.scrollBy({
+        top: direction === "down" ? amount : direction === "up" ? -amount : 0,
+        left: direction === "right" ? amount : direction === "left" ? -amount : 0,
+        behavior: "auto",
+      });
+    }
+    await nextPaint();
+    this.collector.markDirty();
+    const snapshot = this.collector.observe({ includeOffscreen: false, limit: 300 });
+    return { snapshot };
+  }
+
+  private async prepareAction(payload: unknown): Promise<Record<string, unknown>> {
+    const request = parseAction(payload);
+    const resolved = this.collector.resolve(request.ref, request.snapshotId, request.revision);
+    const beforeRevision = resolved.snapshot.revision;
+
+    if (request.kind !== "click" || request.inputMode === "logical") {
+      return { action: { status: "prepared", actionId: request.actionId, kind: request.kind, ref: request.ref, execution: "logical", beforeRevision, afterRevision: beforeRevision } satisfies ActionResult };
+    }
+
+    resolved.element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" as ScrollBehavior });
+    await nextPaint();
+    const point = nativePointForElement(resolved.element);
+    const hitTest = hitTestMatches(resolved.element, point.x, point.y);
+    if (!hitTest) {
+      throw new AgentInputError("TARGET_OCCLUDED", "target is not the hit-tested element at its click point");
+    }
+    this.collector.markDirty();
+    const snapshot = this.collector.observe({ includeOffscreen: true, limit: 500 });
+    return {
+      action: {
+        status: "prepared",
+        actionId: request.actionId,
+        kind: request.kind,
+        ref: request.ref,
+        execution: "native",
+        nativeInput: {
+          coordinateSpace: point.complete ? "top-viewport-css-px" : "frame-viewport-css-px",
+          complete: point.complete,
+          x: point.x,
+          y: point.y,
+          framePath: point.framePath,
+        },
+        beforeRevision,
+        afterRevision: snapshot.revision,
+        snapshot,
+      } satisfies ActionResult,
+    };
+  }
+
+  private async executeLogicalAction(payload: unknown): Promise<Record<string, unknown>> {
+    const request = parseAction(payload);
+    const resolved = this.collector.resolve(request.ref, request.snapshotId, request.revision);
+    const beforeRevision = resolved.snapshot.revision;
+    const element = resolved.element as HTMLElement;
+    element.focus({ preventScroll: true });
+
+    switch (request.kind) {
+      case "click":
+        element.click();
+        break;
+      case "fill":
+        if (request.value === undefined) throw new AgentInputError("INVALID_ACTION", "fill requires value");
+        setEditableValue(element, request.value);
+        break;
+      case "select":
+        if (request.value === undefined || !(element instanceof HTMLSelectElement)) {
+          throw new AgentInputError("INVALID_ACTION", "select requires a select element and value");
+        }
+        if (!Array.from(element.options).some((option) => option.value === request.value)) {
+          throw new AgentInputError("OPTION_NOT_FOUND", "select option does not exist");
+        }
+        element.value = request.value;
+        dispatchInputEvents(element, "insertReplacementText");
+        break;
+      case "press":
+        if (!request.key) throw new AgentInputError("INVALID_ACTION", "press requires key");
+        logicalPress(element, request.key);
+        break;
+      case "scroll":
+        element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" as ScrollBehavior });
+        break;
+    }
+
+    await nextPaint();
+    this.collector.markDirty();
+    const snapshot = this.collector.observe({ includeOffscreen: false, limit: 300 });
+    if (request.expected) {
+      const verified = await this.waitForCondition(request.expected, 3_000);
+      if (!verified) throw new AgentInputError("POSTCONDITION_FAILED", "action postcondition was not observed");
+    }
+    return {
+      action: {
+        status: "ok",
+        actionId: request.actionId,
+        kind: request.kind,
+        ref: request.ref,
+        execution: "logical",
+        beforeRevision,
+        afterRevision: snapshot.revision,
+        snapshot,
+      } satisfies ActionResult,
+    };
+  }
+
+  private async verifyAction(payload: unknown): Promise<Record<string, unknown>> {
+    if (!isRecord(payload)) throw new AgentInputError("INVALID_ACTION", "verification payload must be an object");
+    const actionId = safeString(payload.actionId, 128) ?? "unknown";
+    const kind = safeString(payload.kind, 32) as ActionRequest["kind"] | undefined;
+    const ref = safeString(payload.ref, 128) ?? "unknown";
+    const expected = payload.expected === undefined ? undefined : parseCondition(payload.expected);
+    if (expected && !(await this.waitForCondition(expected, 5_000))) {
+      throw new AgentInputError("POSTCONDITION_FAILED", "action postcondition was not observed");
+    }
+    const snapshot = this.collector.observe({ includeOffscreen: false, limit: 300 });
+    return {
+      action: {
+        status: "ok",
+        actionId,
+        kind: kind ?? "click",
+        ref,
+        execution: "native",
+        beforeRevision: snapshot.revision,
+        afterRevision: snapshot.revision,
+        snapshot,
+      } satisfies ActionResult,
+    };
+  }
+
+  private async wait(payload: unknown): Promise<Record<string, unknown>> {
+    if (!isRecord(payload)) throw new AgentInputError("INVALID_WAIT", "wait payload must be an object");
+    const condition = parseCondition(payload.condition);
+    const timeoutMs = safeInteger(payload.timeoutMs, 50, 30_000) ?? 10_000;
+    const satisfied = await this.waitForCondition(condition, timeoutMs);
+    const snapshot = this.collector.observe({ includeOffscreen: false, limit: 300 });
+    return { condition, satisfied, snapshot };
+  }
+
+  private async waitForCondition(condition: WaitCondition, timeoutMs: number): Promise<boolean> {
+    const started = Date.now();
+    while (Date.now() - started <= timeoutMs) {
+      if (this.conditionSatisfied(condition)) return true;
+      await sleep(50);
+    }
+    return this.conditionSatisfied(condition);
+  }
+
+  private conditionSatisfied(condition: WaitCondition): boolean {
+    switch (condition.kind) {
+      case "text":
+        return Boolean(condition.value && (document.body?.innerText ?? "").includes(condition.value));
+      case "textGone":
+        return Boolean(condition.value && !(document.body?.innerText ?? "").includes(condition.value));
+      case "url":
+        return Boolean(condition.value && location.href.includes(condition.value));
+      case "refVisible":
+      case "refEnabled": {
+        if (!condition.ref) return false;
+        try {
+          if (this.collector.isDirty()) this.collector.observe({ includeOffscreen: true, limit: 500 });
+          const target = this.collector.resolve(condition.ref);
+          return condition.kind === "refVisible" ? target.node.state.visible : target.node.state.enabled;
+        } catch {
+          return false;
+        }
+      }
+      case "revisionAtLeast":
+        if (this.collector.isDirty()) this.collector.observe({ includeOffscreen: true, limit: 500 });
+        return (this.collector.getCurrentSnapshot()?.revision ?? 0) >= (condition.revision ?? Number.MAX_SAFE_INTEGER);
+      case "stable":
+        return this.collector.stableFor(condition.stableMs ?? 250);
+    }
+  }
+}
+
+const scope = globalThis as unknown as Record<string, unknown>;
+const existing = scope[GLOBAL_KEY] as AgentGlobalState | undefined;
+if (existing) {
+  existing.reconnect();
+} else {
+  const runtime = new PageAgentRuntime();
+  const state: AgentGlobalState = { reconnect: () => runtime.connect() };
+  scope[GLOBAL_KEY] = state;
+  runtime.connect();
+}

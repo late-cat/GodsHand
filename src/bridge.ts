@@ -11,6 +11,8 @@ import {
   encodeBridgeMessage,
   MAX_BRIDGE_MESSAGE_BYTES,
   parseBridgeMessage,
+  type BridgeMethod,
+  type BridgePayloadByMethod,
   type BridgeMessage,
   type BridgeRequest,
   type BridgeResponse,
@@ -429,6 +431,21 @@ export class BridgeServer {
       }
       return { connected: false, errorCode: "BRIDGE_REQUEST_FAILED" };
     }
+  }
+
+  public async requestExtension<M extends Exclude<BridgeMethod, "hello">>(
+    method: M,
+    payload: BridgePayloadByMethod[M],
+  ): Promise<Record<string, unknown>> {
+    const connection = this.activeConnection;
+    if (
+      this.stopping ||
+      !connection?.authenticated ||
+      connection.socket.readyState !== WebSocket.OPEN
+    ) {
+      throw new BridgeRequestError("EXTENSION_NOT_CONNECTED", "extension is not ready");
+    }
+    return this.sendRequest(connection, createRequest(method, payload));
   }
 
   private handleHttpRequest(request: IncomingMessage, response: ServerResponse): void {

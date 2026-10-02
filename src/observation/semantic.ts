@@ -1,0 +1,451 @@
+import { isSensitiveElement, redactText, redactValue } from "./redaction.js";
+import type {
+  FindOptions,
+  ObserveOptions,
+  SemanticAction,
+  SemanticFingerprint,
+  SemanticNode,
+  SemanticSnapshot,
+  SemanticState,
+  ViewportBounds,
+} from "./types.js";
+
+type DomRoot = Document | ShadowRoot;
+
+interface Candidate {
+  element: Element;
+  shadowPath: string[];
+}
+
+export class SemanticResolutionError extends Error {
+  public readonly code: string;
+
+  public constructor(code: string, message: string) {
+    super(message);
+    this.name = "SemanticResolutionError";
+    this.code = code;
+  }
+}
+
+function randomDocumentId(): string {
+  const cryptoObject = globalThis.crypto as Crypto | undefined;
+  if (cryptoObject?.randomUUID) {
+    return `doc-${cryptoObject.randomUUID()}`;
+  }
+  return `doc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+function normalize(value: string | null | undefined): string {
+  return value?.replace(/\s+/g, " ").trim() ?? "";
+}
+
+function hash(value: string): string {
+  let result = 2_166_136_261;
+  for (let index = 0; index < value.length; index += 1) {
+    result ^= value.charCodeAt(index);
+    result = Math.imul(result, 16_777_619);
+  }
+  return (result >>> 0).toString(16).padStart(8, "0");
+}
+
+function toBounds(rect: DOMRect): ViewportBounds {
+  return {
+    x: Math.round(rect.x * 100) / 100,
+    y: Math.round(rect.y * 100) / 100,
+    width: Math.round(rect.width * 100) / 100,
+    height: Math.round(rect.height * 100) / 100,
+  };
+}
+
+function getText(element: Element): string {
+  return redactText(element.textContent ?? "", 320);
+}
+
+function getRole(element: Element): string {
+  const explicitRole = normalize(element.getAttribute("role"));
+  if (explicitRole) {
+    return explicitRole.split(/\s+/)[0] ?? "generic";
+  }
+
+  const tagName = element.tagName.toLowerCase();
+  if (tagName === "a" && element.hasAttribute("href")) return "link";
+  if (tagName === "button") return "button";
+  if (tagName === "textarea") return "textbox";
+  if (tagName === "select") return "combobox";
+  if (tagName === "option") return "option";
+  if (tagName === "summary") return "button";
+  if (tagName === "input") {
+    const type = (element.getAttribute("type") ?? "text").toLowerCase();
+    if (type === "checkbox") return "checkbox";
+    if (type === "radio") return "radio";
+    if (type === "range") return "slider";
+    if (type === "submit" || type === "button" || type === "reset") return "button";
+    return "textbox";
+  }
+  if (element.hasAttribute("contenteditable")) return "textbox";
+  if (element.hasAttribute("tabindex")) return "generic";
+  return "generic";
+}
+
+function textFromReferencedLabels(element: Element): string {
+  const ids = normalize(element.getAttribute("aria-labelledby"));
+  if (!ids) return "";
+  return ids
+    .split(/\s+/)
+    .map((id) => element.ownerDocument.getElementById(id)?.textContent ?? "")
+    .map(normalize)
+    .filter(Boolean)
+    .join(" ");
+}
+
+function getAccessibleName(element: Element, role: string): string {
+  const ariaLabel = normalize(element.getAttribute("aria-label"));
+  if (ariaLabel) return ariaLabel;
+
+  const referenced = textFromReferencedLabels(element);
+  if (referenced) return referenced;
+
+  const input = element as HTMLInputElement;
+  const labels = "labels" in input ? input.labels : null;
+  const labelText = labels ? normalize(Array.from(labels).map((label) => label.textContent ?? "").join(" ")) : "";
+  if (labelText) return labelText;
+
+  const tagName = element.tagName.toLowerCase();
+  if (tagName === "img") {
+    return normalize(element.getAttribute("alt")) || normalize(element.getAttribute("title"));
+  }
+  if (tagName === "input" && ["submit", "button", "reset"].includes(input.type.toLowerCase())) {
+    return normalize(input.value) || normalize(element.getAttribute("title"));
+  }
+
+  const placeholder = normalize(element.getAttribute("placeholder"));
+  const text = getText(element);
+  if (text && role !== "textbox") return text;
+  return placeholder || normalize(element.getAttribute("title"));
+}
+
+function isDisabled(element: Element): boolean {
+  if (element.hasAttribute("disabled") || element.getAttribute("aria-disabled") === "true") {
+    return true;
+  }
+  const candidate = element as HTMLButtonElement | HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
+  return "disabled" in candidate && candidate.disabled === true;
+}
+
+function hasHiddenAncestor(element: Element): boolean {
+  let current: Element | null = element;
+  while (current) {
+    if (
+      current.hasAttribute("hidden") ||
+      current.hasAttribute("inert") ||
+      current.getAttribute("aria-hidden") === "true"
+    ) {
+      return true;
+    }
+    const style = getComputedStyle(current);
+    if (style.display === "none" || style.visibility === "hidden" || style.pointerEvents === "none") {
+      return true;
+    }
+    if (current.parentElement) {
+      current = current.parentElement;
+      continue;
+    }
+    const root = current.getRootNode();
+    current = root instanceof ShadowRoot ? root.host : null;
+  }
+  return false;
+}
+
+function hasViewportIntersection(rect: DOMRect): boolean {
+  return rect.right > 0 && rect.bottom > 0 && rect.left < window.innerWidth && rect.top < window.innerHeight;
+}
+
+function isInteractive(element: Element): boolean {
+  const role = getRole(element);
+  const tagName = element.tagName.toLowerCase();
+  return (
+    ["a", "button", "input", "textarea", "select", "option", "summary"].includes(tagName) ||
+    role !== "generic" ||
+    element.hasAttribute("contenteditable") ||
+    (element.hasAttribute("tabindex") && element.getAttribute("tabindex") !== "-1")
+  );
+}
+
+function getActions(element: Element, role: string): SemanticAction[] {
+  const actions: SemanticAction[] = [];
+  const tagName = element.tagName.toLowerCase();
+  if (
+    ["a", "button", "summary", "checkbox", "radio", "option", "menuitem", "tab"].includes(role) ||
+    ["a", "button", "summary"].includes(tagName)
+  ) {
+    actions.push("click");
+  }
+  if (
+    ["input", "textarea", "select"].includes(tagName) ||
+    element.hasAttribute("contenteditable") ||
+    role === "textbox" ||
+    role === "combobox"
+  ) {
+    actions.push("fill", "press");
+  }
+  if (tagName === "select" || role === "combobox") actions.push("select");
+  if (element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth) actions.push("scroll");
+  return [...new Set(actions)];
+}
+
+function getClosedOrOpenShadowRoot(element: Element): ShadowRoot | null {
+  if (element.shadowRoot) return element.shadowRoot;
+  try {
+    const extensionChrome = (globalThis as unknown as {
+      chrome?: { dom?: { openOrClosedShadowRoot?: (host: Element) => ShadowRoot | null } };
+    }).chrome;
+    return extensionChrome?.dom?.openOrClosedShadowRoot?.(element) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function hostName(element: Element): string {
+  const role = getRole(element);
+  const label = normalize(element.getAttribute("aria-label"));
+  return `${element.tagName.toLowerCase()}:${role}:${label.slice(0, 40)}`;
+}
+
+function ancestorFingerprint(element: Element): string {
+  const parts: string[] = [];
+  let current: Element | null = element.parentElement;
+  for (let count = 0; count < 5 && current; count += 1) {
+    parts.push(`${current.tagName.toLowerCase()}:${getRole(current)}`);
+    current = current.parentElement;
+  }
+  return hash(parts.join("/"));
+}
+
+function isElementInViewport(element: Element, rect: DOMRect): boolean {
+  if (hasHiddenAncestor(element) || rect.width <= 0 || rect.height <= 0) return false;
+  return hasViewportIntersection(rect);
+}
+
+export interface ResolvedSemanticTarget {
+  element: Element;
+  node: SemanticNode;
+  snapshot: SemanticSnapshot;
+}
+
+export class SemanticCollector {
+  private readonly elementRefs = new WeakMap<Element, string>();
+  private readonly observedRoots = new WeakSet<Node>();
+  private readonly mutationObserver: MutationObserver;
+  private readonly resizeObserver: ResizeObserver | null;
+  private readonly snapshotId = randomDocumentId();
+  private nextRef = 1;
+  private revision = 0;
+  private dirty = true;
+  private lastMutationAt = Date.now();
+  private currentSnapshot: SemanticSnapshot | null = null;
+  private readonly refToElement = new Map<string, Element>();
+  private lastUrl = location.href;
+
+  public constructor() {
+    this.mutationObserver = new MutationObserver(() => {
+      this.dirty = true;
+      this.lastMutationAt = Date.now();
+    });
+    this.resizeObserver = typeof ResizeObserver === "undefined"
+      ? null
+      : new ResizeObserver(() => this.markDirty());
+    this.observeRoot(document);
+    document.addEventListener("input", () => (this.dirty = true), true);
+    document.addEventListener("change", () => (this.dirty = true), true);
+    document.addEventListener("focusin", () => (this.dirty = true), true);
+    document.addEventListener("focusout", () => (this.dirty = true), true);
+    window.addEventListener("popstate", () => this.markDirty());
+    window.addEventListener("hashchange", () => this.markDirty());
+    window.addEventListener("resize", () => (this.dirty = true), { passive: true });
+    window.addEventListener("scroll", () => (this.dirty = true), { passive: true, capture: true });
+  }
+
+  public observe(options: ObserveOptions = {}): SemanticSnapshot {
+    if (location.href !== this.lastUrl) this.markDirty();
+    this.lastUrl = location.href;
+    const dirtyAtStart = this.dirty;
+    const limit = Math.max(1, Math.min(options.limit ?? 200, 500));
+    const query = normalize(options.query).toLocaleLowerCase();
+    const roleFilter = normalize(options.role).toLocaleLowerCase();
+    const candidates = this.collectCandidates();
+    const nodes: SemanticNode[] = [];
+    let omittedNodeCount = 0;
+    this.refToElement.clear();
+    this.revision += 1;
+
+    for (const candidate of candidates) {
+      if (!isInteractive(candidate.element)) continue;
+      const node = this.describe(candidate.element, candidate.shadowPath, options.includeValues === true);
+      if (!node) continue;
+      this.refToElement.set(node.ref, candidate.element);
+      const inViewport = node.rect ? isElementInViewport(candidate.element, candidate.element.getBoundingClientRect()) : false;
+      if (!options.includeOffscreen && !inViewport) continue;
+      const haystack = `${node.role} ${node.name} ${node.description ?? ""}`.toLocaleLowerCase();
+      if (query && !haystack.includes(query)) continue;
+      if (roleFilter && node.role.toLocaleLowerCase() !== roleFilter) continue;
+      if (nodes.length >= limit) {
+        omittedNodeCount += 1;
+        continue;
+      }
+      nodes.push(node);
+    }
+
+    const snapshot: SemanticSnapshot = {
+      schemaVersion: 1,
+      untrustedContent: true,
+      snapshotId: this.snapshotId,
+      revision: this.revision,
+      capturedAt: new Date().toISOString(),
+      url: location.href,
+      title: redactText(document.title, 200),
+      viewport: {
+        width: window.innerWidth,
+        height: window.innerHeight,
+        devicePixelRatio: window.devicePixelRatio,
+        scrollX: window.scrollX,
+        scrollY: window.scrollY,
+      },
+      nodes,
+      omittedNodeCount,
+      dirty: dirtyAtStart || this.dirty,
+    };
+    this.currentSnapshot = snapshot;
+    this.dirty = false;
+    return snapshot;
+  }
+
+  public find(options: FindOptions): SemanticSnapshot {
+    return this.observe({
+      query: options.query,
+      ...(options.role === undefined ? {} : { role: options.role }),
+      ...(options.limit === undefined ? {} : { limit: options.limit }),
+      ...(options.includeOffscreen === undefined ? {} : { includeOffscreen: options.includeOffscreen }),
+    });
+  }
+
+  public resolve(ref: string, snapshotId?: string, revision?: number): ResolvedSemanticTarget {
+    const snapshot = this.currentSnapshot ?? this.observe({ includeOffscreen: true });
+    if (snapshotId && snapshot.snapshotId !== snapshotId) {
+      throw new SemanticResolutionError("STALE_SNAPSHOT", "snapshot belongs to a different document");
+    }
+    if (revision !== undefined && snapshot.revision !== revision) {
+      throw new SemanticResolutionError("STALE_SNAPSHOT", "page changed after the target was observed");
+    }
+    const element = this.refToElement.get(ref);
+    const node = snapshot.nodes.find((candidate) => candidate.ref === ref);
+    if (!element || !node) {
+      throw new SemanticResolutionError("REF_NOT_FOUND", "semantic target is no longer present");
+    }
+    if (!this.isActionable(element)) {
+      throw new SemanticResolutionError("NOT_ACTIONABLE", "semantic target is hidden, disabled, or empty");
+    }
+    return { element, node, snapshot };
+  }
+
+  public getCurrentSnapshot(): SemanticSnapshot | null {
+    return this.currentSnapshot;
+  }
+
+  public markDirty(): void {
+    this.dirty = true;
+    this.lastMutationAt = Date.now();
+  }
+
+  public isDirty(): boolean {
+    return this.dirty;
+  }
+
+  public stableFor(milliseconds: number): boolean {
+    return Date.now() - this.lastMutationAt >= milliseconds && !this.dirty;
+  }
+
+  private observeRoot(root: DomRoot): void {
+    if (this.observedRoots.has(root)) return;
+    this.observedRoots.add(root);
+    this.mutationObserver.observe(root, { subtree: true, childList: true, attributes: true, characterData: true });
+  }
+
+  private collectCandidates(): Candidate[] {
+    const candidates: Candidate[] = [];
+    const roots: Array<{ root: DomRoot; shadowPath: string[] }> = [{ root: document, shadowPath: [] }];
+    const visitedRoots = new Set<DomRoot>();
+
+    while (roots.length > 0) {
+      const current = roots.shift();
+      if (!current || visitedRoots.has(current.root)) continue;
+      visitedRoots.add(current.root);
+      this.observeRoot(current.root);
+      const elements = Array.from(current.root.querySelectorAll("*"));
+      for (const element of elements) {
+        if (isInteractive(element)) {
+          candidates.push({ element, shadowPath: current.shadowPath });
+        }
+        const shadowRoot = getClosedOrOpenShadowRoot(element);
+        if (shadowRoot && !visitedRoots.has(shadowRoot)) {
+          roots.push({ root: shadowRoot, shadowPath: [...current.shadowPath, hostName(element)] });
+        }
+      }
+    }
+    return candidates;
+  }
+
+  private describe(element: Element, shadowPath: string[], includeValues: boolean): SemanticNode | null {
+    this.resizeObserver?.observe(element);
+    const rects = Array.from(element.getClientRects()).map(toBounds);
+    const rect = element.getBoundingClientRect();
+    const role = getRole(element);
+    const name = getAccessibleName(element, role);
+    const sensitive = isSensitiveElement(element);
+    const state: SemanticState = {
+      visible: isElementInViewport(element, rect),
+      enabled: !isDisabled(element),
+      focused: document.activeElement === element,
+      editable: element.hasAttribute("contenteditable") || ["input", "textarea"].includes(element.tagName.toLowerCase()),
+      sensitive,
+    };
+    if (element.hasAttribute("aria-checked")) state.checked = element.getAttribute("aria-checked") === "true";
+    if (element.hasAttribute("checked")) state.checked = true;
+    if (element.hasAttribute("aria-expanded")) state.expanded = element.getAttribute("aria-expanded") === "true";
+    if (element.hasAttribute("aria-selected")) state.selected = element.getAttribute("aria-selected") === "true";
+    if (element.hasAttribute("required")) state.required = true;
+
+    const ref = this.elementRefs.get(element) ?? `r${this.nextRef++}`;
+    this.elementRefs.set(element, ref);
+    const fingerprint: SemanticFingerprint = {
+      tagName: element.tagName.toLowerCase(),
+      role,
+      nameHash: hash(name),
+      textHash: hash(getText(element)),
+      ancestorHash: ancestorFingerprint(element),
+      shadowPath,
+    };
+    const input = element as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+    const rawValue = "value" in input ? String(input.value ?? "") : "";
+    const value = includeValues ? redactValue(rawValue, sensitive) : undefined;
+    const node: SemanticNode = {
+      ref,
+      role,
+      name: redactText(name, 240),
+      tagName: element.tagName.toLowerCase(),
+      state,
+      actions: getActions(element, role),
+      rect: rect.width > 0 && rect.height > 0 ? toBounds(rect) : null,
+      clientRects: rects,
+      fingerprint,
+    };
+    const description = redactText(element.getAttribute("aria-description") ?? element.getAttribute("title") ?? "", 240);
+    if (description) node.description = description;
+    if (value !== undefined) node.value = value;
+    return node;
+  }
+
+  private isActionable(element: Element): boolean {
+    const rect = element.getBoundingClientRect();
+    return !hasHiddenAncestor(element) && !isDisabled(element) && rect.width > 0 && rect.height > 0;
+  }
+}
