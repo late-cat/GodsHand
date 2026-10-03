@@ -6,6 +6,8 @@ await mkdir("dist/extension", { recursive: true });
 await copyFile("extension/manifest.json", "dist/extension/manifest.json");
 await copyFile("extension/options.html", "dist/extension/options.html");
 await copyFile("extension/review.html", "dist/extension/review.html");
+await copyFile("extension/icon48.png", "dist/extension/icon48.png");
+await copyFile("extension/icon128.png", "dist/extension/icon128.png");
 
 await build({
   entryPoints: ["src/extension/service-worker.ts"],

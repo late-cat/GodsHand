@@ -1,9 +1,13 @@
 {
   "manifest_version": 3,
-  "name": "God's Hand Bridge",
+  "name": "GodsHand",
   "version": "0.1.0",
-  "description": "User-authorized semantic browser bridge for the local God's Hand broker.",
+  "description": "User-authorized semantic browser bridge for the local GodsHand broker.",
   "minimum_chrome_version": "120",
+  "icons": {
+    "48": "icon48.png",
+    "128": "icon128.png"
+  },
   "permissions": [
     "storage",
     "scripting",
@@ -16,7 +20,11 @@
     "type": "module"
   },
   "action": {
-    "default_title": "God's Hand Bridge"
+    "default_icon": {
+      "48": "icon48.png",
+      "128": "icon128.png"
+    },
+    "default_title": "GodsHand"
   },
   "options_page": "options.html",
   "content_security_policy": {
