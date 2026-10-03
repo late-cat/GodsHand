@@ -8,9 +8,7 @@
     "storage",
     "scripting",
     "activeTab",
-    "alarms"
-  ],
-  "optional_permissions": [
+    "alarms",
     "debugger"
   ],
   "background": {

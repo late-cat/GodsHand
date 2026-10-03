@@ -1,4 +1,7 @@
 import { SemanticCollector, SemanticResolutionError } from "../observation/semantic.js";
+import { VisualPageProbe } from "../visual/page.js";
+import { PageNativeTools } from "../page-native/adapter.js";
+import type { VisualProbe, Point } from "../phase5/types.js";
 import type {
   ActionRequest,
   ActionResult,
@@ -39,8 +42,12 @@ function sleep(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-function nextPaint(): Promise<void> {
-  return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+async function settleDom(): Promise<void> {
+  // Background tabs can throttle or pause requestAnimationFrame. A page
+  // action must not depend on a future paint; layout reads force geometry when
+  // needed and a microtask lets synchronous event handlers finish.
+  await Promise.resolve();
+  document.documentElement?.getBoundingClientRect();
 }
 
 function safeString(value: unknown, limit = 256): string | undefined {
@@ -223,6 +230,9 @@ function logicalPress(element: Element, key: string): void {
 function toAgentError(error: unknown): AgentErrorResponse["error"] {
   if (error instanceof SemanticResolutionError) return { code: error.code, message: error.message };
   if (error instanceof AgentInputError) return { code: error.code, message: error.message };
+  if (error instanceof Error && "code" in error && typeof error.code === "string") {
+    return { code: error.code.slice(0, 64), message: error.message.slice(0, 256) };
+  }
   return { code: "AGENT_ERROR", message: error instanceof Error ? error.message : "page agent failed" };
 }
 
@@ -238,10 +248,15 @@ export class AgentInputError extends Error {
 
 class PageAgentRuntime {
   private readonly collector = new SemanticCollector();
+  private visualProbe: VisualPageProbe | null = null;
+  private nativeTools: PageNativeTools | null = null;
   private port: chrome.runtime.Port | null = null;
   private connectionGeneration = 0;
 
   public connect(): void {
+    // Reinjection is only discovery/recovery, not a reason to replace a live port
+    // and cancel operations already using it.
+    if (this.port !== null) return;
     const generation = ++this.connectionGeneration;
     try {
       const port = chrome.runtime.connect({ name: "gods-hand-page-agent" });
@@ -250,7 +265,11 @@ class PageAgentRuntime {
         void this.handleMessage(port, generation, message);
       });
       port.onDisconnect.addListener(() => {
-        if (this.port === port) this.port = null;
+        if (this.port === port) {
+          this.port = null;
+          this.nativeTools?.cancelPending();
+          this.visualProbe?.clearTargets();
+        }
       });
       port.postMessage({
         type: "ready",
@@ -290,6 +309,26 @@ class PageAgentRuntime {
 
   private async dispatch(request: AgentRequest): Promise<Record<string, unknown>> {
     switch (request.method) {
+      case "visual_probe":
+        this.visualProbe ??= new VisualPageProbe();
+        return { probe: this.visualProbe.read({ captureTargets: isRecord(request.payload) && request.payload.captureTargets === true }) };
+      case "visual_prepare": {
+        if (!isRecord(request.payload) || typeof request.payload.actionId !== "string" || !request.payload.actionId || request.payload.actionId.length > 128) {
+          throw new AgentInputError("INVALID_VISUAL_REQUEST", "Invalid visual request");
+        }
+        this.visualProbe ??= new VisualPageProbe();
+        return asRecord(this.visualProbe.preparePoint(request.payload.probe as VisualProbe, request.payload.point as Point, request.payload.actionId));
+      }
+      case "native_tools":
+        this.nativeTools ??= new PageNativeTools();
+        return asRecord(await this.nativeTools.discover());
+      case "native_call": {
+        if (!isRecord(request.payload) || typeof request.payload.toolId !== "string" || typeof request.payload.invocationId !== "string" || !isRecord(request.payload.input)) {
+          throw new AgentInputError("INVALID_NATIVE_REQUEST", "Invalid native tool request");
+        }
+        this.nativeTools ??= new PageNativeTools();
+        return this.nativeTools.call({ toolId: request.payload.toolId, invocationId: request.payload.invocationId, input: request.payload.input });
+      }
       case "observe": {
         const snapshot = this.collector.observe(parseObservePayload(request.payload));
         return { snapshot };
@@ -321,7 +360,7 @@ class PageAgentRuntime {
     const revision = safeInteger(request.revision, 0, Number.MAX_SAFE_INTEGER);
     if (ref) {
       const resolved = this.collector.resolve(ref, snapshotId, revision);
-      resolved.element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" as ScrollBehavior });
+      resolved.element.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
     } else {
       const direction = request.direction;
       const amount = safeInteger(request.amount, 1, 10_000) ?? 600;
@@ -332,7 +371,7 @@ class PageAgentRuntime {
         behavior: "auto",
       });
     }
-    await nextPaint();
+    await settleDom();
     this.collector.markDirty();
     const snapshot = this.collector.observe({ includeOffscreen: false, limit: 300 });
     return { snapshot };
@@ -347,8 +386,8 @@ class PageAgentRuntime {
       return { action: { status: "prepared", actionId: request.actionId, kind: request.kind, ref: request.ref, execution: "logical", beforeRevision, afterRevision: beforeRevision } satisfies ActionResult };
     }
 
-    resolved.element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" as ScrollBehavior });
-    await nextPaint();
+    resolved.element.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
+    await settleDom();
     const point = nativePointForElement(resolved.element);
     const hitTest = hitTestMatches(resolved.element, point.x, point.y);
     if (!hitTest) {
@@ -407,15 +446,15 @@ class PageAgentRuntime {
         logicalPress(element, request.key);
         break;
       case "scroll":
-        element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" as ScrollBehavior });
+        element.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
         break;
     }
 
-    await nextPaint();
+    await settleDom();
     this.collector.markDirty();
     const snapshot = this.collector.observe({ includeOffscreen: false, limit: 300 });
     if (request.expected) {
-      const verified = await this.waitForCondition(request.expected, 3_000);
+      const verified = await this.waitForCondition(request.expected, 10_000);
       if (!verified) throw new AgentInputError("POSTCONDITION_FAILED", "action postcondition was not observed");
     }
     return {
@@ -438,7 +477,7 @@ class PageAgentRuntime {
     const kind = safeString(payload.kind, 32) as ActionRequest["kind"] | undefined;
     const ref = safeString(payload.ref, 128) ?? "unknown";
     const expected = payload.expected === undefined ? undefined : parseCondition(payload.expected);
-    if (expected && !(await this.waitForCondition(expected, 5_000))) {
+    if (expected && !(await this.waitForCondition(expected, 10_000))) {
       throw new AgentInputError("POSTCONDITION_FAILED", "action postcondition was not observed");
     }
     const snapshot = this.collector.observe({ includeOffscreen: false, limit: 300 });

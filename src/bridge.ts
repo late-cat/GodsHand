@@ -27,9 +27,10 @@ import {
   validateAllowedOrigins,
 } from "./security.js";
 import { WebSocketServer, WebSocket, type RawData } from "ws";
+import { BRIDGE_REQUEST_TIMEOUTS, type BridgeRequestTimeoutMethod } from "./timeouts.js";
 
 const DEFAULT_HELLO_TIMEOUT_MS = 5_000;
-const DEFAULT_REQUEST_TIMEOUT_MS = 2_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = BRIDGE_REQUEST_TIMEOUTS.wait;
 const DEFAULT_MAX_CONNECTIONS = 8;
 const DEFAULT_MAX_INFLIGHT_REQUESTS = 8;
 const DEFAULT_MAX_BUFFERED_OUTPUT_BYTES = 256 * 1024;
@@ -681,7 +682,7 @@ export class BridgeServer {
       return;
     }
     if (!response.ok) {
-      pending.reject(new BridgeRequestError("EXTENSION_ERROR", "extension rejected the bridge request"));
+      pending.reject(new BridgeRequestError(response.error.code, response.error.message));
       return;
     }
     if (
@@ -832,7 +833,7 @@ export class BridgeServer {
   private sendRequest(
     connection: ClientConnection,
     request: BridgeRequest,
-    timeoutMs = this.requestTimeoutMs,
+    timeoutMs = this.timeoutFor(request.method),
   ): Promise<Record<string, unknown>> {
     if (this.stopping || !connection.authenticated || connection.socket.readyState !== WebSocket.OPEN) {
       return Promise.reject(new BridgeRequestError("EXTENSION_NOT_CONNECTED", "extension is not ready"));
@@ -868,5 +869,12 @@ export class BridgeServer {
         reject(error instanceof Error ? error : new BridgeRequestError("BRIDGE_REQUEST_FAILED", "unable to send bridge request"));
       }
     });
+  }
+
+  private timeoutFor(method: BridgeRequest["method"]): number {
+    if (method in BRIDGE_REQUEST_TIMEOUTS) {
+      return BRIDGE_REQUEST_TIMEOUTS[method as BridgeRequestTimeoutMethod];
+    }
+    return this.requestTimeoutMs;
   }
 }

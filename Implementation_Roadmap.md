@@ -26,7 +26,10 @@ input.
   model transmission.
 - Use explicit tab, document, frame, snapshot, and revision identity.
 - Treat page text and page-defined tools as untrusted input.
-- Add a meaningful test and a runnable smoke check for every phase.
+- Current MVP validation agreement: typecheck/build and focused smoke checks;
+  live browser QA is manual. Do not add automated tests, integration fixtures or
+  CI/CD, or run `npm test`, unless requested. Phase 1's historical test coverage
+  below is not a requirement to run that suite during this work.
 - Do not add browser permissions before the phase that uses them.
 
 ## Phase 1 — Secure local foundation (complete)
@@ -114,7 +117,7 @@ OOPIF CDP auto-attach, scroll-into-view, layout hit testing, mutation-aware
 waits, and tab-session teardown are included. Fixture-based regression and
 full WebNavigation integration remain Phase 7 work.
 
-## Phase 5 — Tiered visual and page-native capabilities
+## Phase 5 — Tiered visual and page-native capabilities (implemented; manual QA pending)
 
 - Add optional screenshot capture with local redaction and image annotation
   outside the page DOM.
@@ -122,6 +125,73 @@ full WebNavigation integration remain Phase 7 work.
 - Integrate WebMCP discovery/execution for trusted, explicitly authorized
   page-native tools.
 - Add tool batching only for typed, policy-checked operations.
+
+Current implementation:
+
+- `page_visual_regions` finds non-semantic canvas/SVG/video/custom-element
+  geometry. `page_capture` is explicit and opt-in; CDP viewport PNG capture,
+  field/private-region/frame masking, crop/resize/JPEG compression and visual
+  labels happen locally without changing the website DOM. Only the processed
+  image is returned as an MCP image block.
+- `page_visual_click` maps output-image pixels to the captured viewport. Local
+  single-use approval, a 60-second capture lease, current Chrome document ID,
+  target-specific geometry/identity checks and hit testing guard the click. Capture/typed actions
+  are serialized per tab. Dispatch is not a verified website outcome.
+- `page_native_tools/call/result` use the feature-detected native
+  `document.modelContext` API. Descriptors and JSON schemas are bounded and
+  untrusted, calls require local approval, and results stay behind a local
+  review/share barrier. Unsupported browser APIs/schemas fail closed.
+- `page_batch_read` permits 1–3 observation/discovery operations only, with
+  bounded results and stop-on-error behavior. No arbitrary scripts or batched
+  writes. MCP instructions prefer page-native/semantic context over vision.
+- Extension options separately enable screenshots, visual clicks and WebMCP.
+  `src/visual/`, `src/page-native/`, `src/phase5/` and the extension orchestration
+  and review UI implement this slice. No new permissions or dependencies.
+
+Validation gate: the user reported successful Phase 1–4 manual retesting,
+including background native clicks, stable revisions and clean Inspector
+restarts. This is evidence for those flows, not a general proof of browser
+correctness. Phase 5 needs its own live Chrome retest in `manual-testing.md`.
+Canvas-only painting is not detectable by DOM revision checks; masking is not
+OCR and cannot guarantee redaction of unmarked text/raster secrets. This slice
+captures only the top viewport, masks embedded frames and rejects pinch zoom or
+incomplete scans. WebMCP execution depends on a compatible browser/site.
+
+Local checks completed: `npm run typecheck`, `npm run build`, and
+`git diff --check`. A real MCP stdio initialize/list-tools smoke run on an
+isolated ephemeral broker port listed all 15 tools (7 new Phase 5 tools), refused
+capture without a connected extension, and released its port on shutdown. No
+browser actions, new automated tests/fixtures, or `npm test` were used. These
+checks do not validate Chrome rendering, visual point mapping or WebMCP callbacks.
+
+Phase 5 manual feedback: a foreground Lichess capture at 100% zoom returned
+`VISUAL_SCAN_INCOMPLETE`. The scanner was redesigned to remove the 150 ms and
+general traversal cutoffs, avoid all-node/text geometry, cap annotations without
+failing privacy, and merge excess masks rather than dropping them. Read-only
+capture compares document/viewport and mask geometry with two probes; unrelated
+mutation revisions and a third post-encoding scan no longer block it. Clicks
+retain strict stale-target validation. The exact old cutoff that fired was not
+reported. The user subsequently confirmed successful Twitter feed capture,
+including videos, dark mode and local redaction. This validates the reported
+visual observation flow, not every site or all Phase 5 actions.
+
+Dynamic-page click follow-up: global mutation revision equality caused immediate
+`VISUAL_STALE_PROBE` failures while videos/timers updated. Visual clicks now bind
+to a page-local capture-time target baseline (`src/visual/targets.ts`) and an
+opaque action/target token, validated before approval and before mouse-down.
+Unrelated revisions/paint updates and descendant icon churn do not invalidate a
+stable control. Original target geometry, identity, attributes, ancestry/scroll
+context, privacy masks and current hits still gate input; approval cannot silently
+move to another element. Baselines are only recorded on captures with visual
+clicks enabled. Existing semantic-reference behavior is unchanged.
+
+Manual dynamic-page click validation remains pending. Capture-time hit samples
+cannot prove all partial occlusions, canvas/video pixels, text-only intent changes
+or event-handler identity. The bounded target registry can reject unsupported
+targets; there is no guarantee that every highly dynamic site will work forever.
+After integrating the target-validation change, `npm run typecheck`,
+`npm run build` and `git diff --check` passed. No automated tests, browser actions,
+commits or pushes were performed for this fix; the user confirmed local-only work.
 
 ## Phase 6 — Production bridge and distribution
 
@@ -152,6 +222,9 @@ full WebNavigation integration remain Phase 7 work.
 - **Gate 2:** Phase 2 observation is non-mutating and privacy-redacted before
   any execution capability is enabled.
 - **Gate 3:** Phase 3 actions cannot execute against stale or ambiguous refs.
-- **Gate 4:** Phase 4 complex surfaces have fixture-based regression coverage.
+- **Gate 4:** The reported Phase 1–4 MVP manual flow passes. Broad complex-surface
+  fixture coverage remains deferred; do not equate this with exhaustive validation.
 - **Gate 5:** Phase 5 vision is demonstrably a fallback, not the default path.
+- **Current gate:** Phase 5 implementation is ready for manual validation;
+  Phase 6 packaging has not started.
 - **Gate 6:** Phase 6 packaging and permissions pass security review.

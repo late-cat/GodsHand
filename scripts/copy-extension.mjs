@@ -5,6 +5,7 @@ await rm("dist/extension", { recursive: true, force: true });
 await mkdir("dist/extension", { recursive: true });
 await copyFile("extension/manifest.json", "dist/extension/manifest.json");
 await copyFile("extension/options.html", "dist/extension/options.html");
+await copyFile("extension/review.html", "dist/extension/review.html");
 
 await build({
   entryPoints: ["src/extension/service-worker.ts"],
@@ -29,12 +30,12 @@ await build({
 });
 
 await build({
-  entryPoints: ["src/extension/options.ts"],
+  entryPoints: ["src/extension/options.ts", "src/extension/review.ts"],
   bundle: true,
   format: "iife",
   platform: "browser",
   target: "chrome120",
-  outfile: "dist/extension/options.js",
+  outdir: "dist/extension",
   sourcemap: true,
   legalComments: "none",
 });

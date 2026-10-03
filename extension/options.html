@@ -9,6 +9,8 @@
       body { max-width: 38rem; margin: 2rem auto; padding: 0 1rem; }
       label { display: block; margin: 1rem 0 0.35rem; font-weight: 600; }
       input { box-sizing: border-box; width: 100%; padding: 0.6rem; }
+      input[type="checkbox"] { width: auto; margin-right: 0.4rem; }
+      fieldset { margin-top: 1.5rem; padding: 0 1rem 1rem; }
       button { margin: 1rem 0.5rem 0 0; padding: 0.6rem 1rem; }
       .help { margin-top: 0.35rem; font-size: 0.9rem; opacity: 0.8; }
       #status { min-height: 1.5rem; }
@@ -26,9 +28,19 @@
         <label for="pairing-token">Pairing token</label>
         <input id="pairing-token" name="pairing-token" type="password" autocomplete="new-password">
         <p class="help">The saved token is never shown. Leave this blank to keep it, or enter a replacement token.</p>
+        <fieldset>
+          <legend>Phase 5 — opt-in capabilities</legend>
+          <label><input id="visual-capture" type="checkbox">Allow redacted screenshots</label>
+          <p class="help">Explicit capture requests may send pixels from the authorized tab to your MCP client and its model. Fields and embedded frames are masked locally. Unmarked text, images, and canvas secrets cannot be detected automatically; use crops/additional masks and avoid sensitive pages.</p>
+          <label><input id="visual-click" type="checkbox">Allow visual click requests</label>
+          <p class="help">Requires screenshot access and a separate local approval for every click. Screenshot coordinates can become stale, especially on animated canvases.</p>
+          <label><input id="page-native" type="checkbox">Allow page-native WebMCP tools</label>
+          <p class="help">Requires a compatible browser/site. Every invocation needs local approval; results stay local until you choose Share result. Website tool descriptions and safety hints are untrusted.</p>
+        </fieldset>
         <button type="submit">Save settings</button>
         <p id="status" role="status" aria-live="polite"></p>
       </form>
+      <p><a href="./review.html" target="_blank" rel="noopener">Review requests and share results</a></p>
     </main>
     <script type="module" src="./options.js"></script>
   </body>

@@ -21,13 +21,17 @@ import type {
   SemanticSnapshot,
   WaitRequest,
 } from "../observation/types.js";
+import { AGENT_REQUEST_TIMEOUTS, type AgentRequestTimeoutMethod } from "../timeouts.js";
+import { Phase5Engine, type Phase5Agent } from "./phase5.js";
+import type { VisualCaptureRequest, VisualClickRequest, NativeCallRequest, NativeToolsRequest, BatchReadRequest } from "../phase5/types.js";
 
 const DEFAULT_BRIDGE_URL = "ws://127.0.0.1:8765/bridge";
 const MIN_RECONNECT_DELAY_MS = 250;
 const MAX_RECONNECT_DELAY_MS = 30_000;
-const AGENT_REQUEST_TIMEOUT_MS = 5_000;
 const HEARTBEAT_INTERVAL_MS = 20_000;
 const SESSION_KEY = "godsHandSession";
+const PERSISTED_SESSION_KEY = "godsHandAuthorizedTab";
+const AGENT_CONNECTION_TIMEOUT_MS = 10_000;
 
 interface ExtensionSettings {
   bridgeUrl: string;
@@ -38,6 +42,14 @@ interface SessionState {
   enabled: boolean;
   tabId: number | null;
   authorizedAt: string | null;
+  origin: string | null;
+}
+
+interface PersistedSession {
+  enabled: true;
+  tabId: number;
+  origin: string | null;
+  authorizedAt: string;
 }
 
 interface AgentConnection {
@@ -56,6 +68,14 @@ interface PendingAgentRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface AgentWaiter {
+  tabId: number;
+  frameId?: number;
+  documentId?: string;
+  timer: ReturnType<typeof setTimeout>;
+  resolve: (connections: AgentConnection[]) => void;
+}
+
 let socket: WebSocket | null = null;
 let handshakeRequestId: string | null = null;
 let authenticated = false;
@@ -64,11 +84,45 @@ let reconnectAttempt = 0;
 let connectInFlight = false;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let authBlocked = false;
-let sessionState: SessionState = { enabled: false, tabId: null, authorizedAt: null };
+let sessionState: SessionState = { enabled: false, tabId: null, authorizedAt: null, origin: null };
+let sessionRestorePromise: Promise<void> | null = null;
 let debuggerController: DebuggerController | null = null;
 
 const agentConnections = new Map<string, AgentConnection>();
 const pendingAgentRequests = new Map<string, PendingAgentRequest>();
+const agentWaiters: AgentWaiter[] = [];
+const phase5 = new Phase5Engine({
+  resolveTab: async (requested) => {
+    const tabId = await resolveSessionTab(requested);
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab.url || !/^https?:\/\//.test(tab.url) || !sessionState.origin || originFromUrl(tab.url) !== sessionState.origin) {
+      throw Object.assign(new Error("Authorize the current web origin using the God's Hand toolbar icon"), { code: "SESSION_NOT_AUTHORIZED" });
+    }
+    if (tab.discarded || tab.frozen) throw Object.assign(new Error("Resume this suspended tab manually before using Phase 5"), { code: "TAB_SUSPENDED" });
+    return tabId;
+  },
+  agent: async (tabId, frameId) => {
+    const injected = await ensureAgents(tabId);
+    const documentId = injected.find((result) => result.frameId === frameId)?.documentId;
+    if (!documentId) throw Object.assign(new Error("Current Chrome document identity is unavailable"), { code: "DOCUMENT_ID_UNAVAILABLE" });
+    const matches = await waitForAgents(tabId, frameId, documentId);
+    const connection = matches.find((candidate) => candidate.frameId === frameId && candidate.documentId === documentId);
+    if (!connection) throw Object.assign(new Error("No authorized page agent for this frame"), { code: "NO_PAGE_AGENT" });
+    return connection;
+  },
+  call: (agent: Phase5Agent, method, payload) => {
+    if (!sessionState.enabled || sessionState.tabId !== agent.tabId) throw Object.assign(new Error("Tab session was revoked"), { code: "SESSION_NOT_AUTHORIZED" });
+    return scheduleAgentRequest(agent as AgentConnection, method, payload);
+  },
+  attach: (tabId) => getDebuggerController().attach(tabId),
+  capture: (tabId, probe) => getDebuggerController().captureViewport(tabId, probe),
+  click: (tabId, point, guard) => getDebuggerController().click(tabId, {
+    ...point, complete: true, coordinateSpace: "top-viewport-css-px", framePath: [], frameId: 0,
+  }, guard),
+  observe: (payload) => observePage(payload as ObserveRequest),
+  find: (payload) => findPage(payload as unknown as FindRequest),
+  authorization: () => sessionState.authorizedAt,
+});
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
@@ -114,30 +168,100 @@ async function readSettings(): Promise<ExtensionSettings> {
 }
 
 async function restoreSession(): Promise<void> {
-  try {
-    const stored = await chrome.storage.session.get({ [SESSION_KEY]: { enabled: false, tabId: null, authorizedAt: null } });
-    const candidate = stored[SESSION_KEY];
-    if (
-      typeof candidate === "object" &&
-      candidate !== null &&
-      "enabled" in candidate &&
-      "tabId" in candidate &&
-      typeof candidate.enabled === "boolean" &&
-      (candidate.tabId === null || typeof candidate.tabId === "number")
-    ) {
+  if (sessionRestorePromise) return sessionRestorePromise;
+  sessionRestorePromise = (async () => {
+    try {
+      await chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" }).catch(() => undefined);
+      const [sessionStored, localStored] = await Promise.all([
+        chrome.storage.session.get({ [SESSION_KEY]: null }),
+        chrome.storage.local.get({ [PERSISTED_SESSION_KEY]: null }),
+      ]);
+      const sessionCandidate = sessionStored[SESSION_KEY];
+      const localCandidate = localStored[PERSISTED_SESSION_KEY];
+      const candidate = isStoredSession(sessionCandidate) ? sessionCandidate : localCandidate;
+      if (!isStoredSession(candidate)) {
+        sessionState = { enabled: false, tabId: null, authorizedAt: null, origin: null };
+        return;
+      }
+
+      let tab: chrome.tabs.Tab;
+      try {
+        tab = await chrome.tabs.get(candidate.tabId);
+      } catch {
+        await clearPersistedSession();
+        return;
+      }
+      const currentOrigin = originFromUrl(tab.url);
+      if (candidate.origin && currentOrigin && candidate.origin !== currentOrigin) {
+        await clearPersistedSession();
+        return;
+      }
       sessionState = {
-        enabled: candidate.enabled,
+        enabled: true,
         tabId: candidate.tabId,
-        authorizedAt: "authorizedAt" in candidate && typeof candidate.authorizedAt === "string" ? candidate.authorizedAt : null,
+        authorizedAt: candidate.authorizedAt,
+        origin: candidate.origin,
       };
+    } catch {
+      sessionState = { enabled: false, tabId: null, authorizedAt: null, origin: null };
     }
-  } catch {
-    sessionState = { enabled: false, tabId: null, authorizedAt: null };
+  })();
+  try {
+    await sessionRestorePromise;
+  } finally {
+    sessionRestorePromise = null;
   }
 }
 
 async function persistSession(): Promise<void> {
   await chrome.storage.session.set({ [SESSION_KEY]: sessionState });
+  if (sessionState.enabled && sessionState.tabId !== null && sessionState.authorizedAt) {
+    const persisted: PersistedSession = {
+      enabled: true,
+      tabId: sessionState.tabId,
+      origin: sessionState.origin,
+      authorizedAt: sessionState.authorizedAt,
+    };
+    await chrome.storage.local.set({ [PERSISTED_SESSION_KEY]: persisted });
+  } else {
+    await chrome.storage.local.remove(PERSISTED_SESSION_KEY);
+  }
+}
+
+function isStoredSession(value: unknown): value is PersistedSession {
+  return (
+    isRecord(value) &&
+    value.enabled === true &&
+    typeof value.tabId === "number" &&
+    Number.isInteger(value.tabId) &&
+    value.tabId > 0 &&
+    (value.origin === null || typeof value.origin === "string") &&
+    typeof value.authorizedAt === "string"
+  );
+}
+
+function originFromUrl(url: string | undefined): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
+
+async function clearPersistedSession(): Promise<void> {
+  const previousTabId = sessionState.tabId;
+  phase5.revoke();
+  sessionState = { enabled: false, tabId: null, authorizedAt: null, origin: null };
+  chrome.action.setBadgeText({ text: "" });
+  if (previousTabId !== null) {
+    closeAgentsForTab(previousTabId);
+    void debuggerController?.detach(previousTabId).catch(() => undefined);
+  }
+  await Promise.allSettled([
+    chrome.storage.session.remove(SESSION_KEY),
+    chrome.storage.local.remove(PERSISTED_SESSION_KEY),
+  ]);
 }
 
 function scheduleReconnect(): void {
@@ -183,11 +307,12 @@ function scheduleAgentRequest(
   payload: unknown,
 ): Promise<Record<string, unknown>> {
   const id = crypto.randomUUID();
+  const timeoutMs = AGENT_REQUEST_TIMEOUTS[method as AgentRequestTimeoutMethod] ?? 15_000;
   return new Promise<Record<string, unknown>>((resolve, reject) => {
     const timer = setTimeout(() => {
       pendingAgentRequests.delete(id);
-      reject(new Error("page agent did not answer in time"));
-    }, AGENT_REQUEST_TIMEOUT_MS);
+      reject(Object.assign(new Error("page agent did not answer in time"), { code: "AGENT_TIMEOUT" }));
+    }, timeoutMs);
     pendingAgentRequests.set(id, { connection, resolve, reject, timer });
     try {
       connection.port.postMessage({ type: "request", id, method, payload } satisfies AgentRequest);
@@ -222,32 +347,56 @@ function closeAgentsForTab(tabId: number): void {
   }
 }
 
-async function ensureAgents(tabId: number): Promise<void> {
+async function ensureAgents(tabId: number): Promise<chrome.scripting.InjectionResult[]> {
   if (!sessionState.enabled || sessionState.tabId !== tabId) {
     throw new Error("SESSION_NOT_AUTHORIZED");
   }
   try {
-    await chrome.scripting.executeScript({
+    return await chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
       files: ["page-agent.js"],
     });
   } catch (error) {
     throw new Error(`PAGE_INJECTION_FAILED: ${errorMessage(error)}`);
   }
-  await new Promise((resolve) => setTimeout(resolve, 75));
 }
 
-async function waitForAgents(tabId: number, frameId?: number): Promise<AgentConnection[]> {
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    const connections = [...agentConnections.values()].filter(
-      (connection) => connection.tabId === tabId && (frameId === undefined || connection.frameId === frameId),
-    );
-    if (connections.length > 0) return connections;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  return [...agentConnections.values()].filter(
-    (connection) => connection.tabId === tabId && (frameId === undefined || connection.frameId === frameId),
+async function waitForAgents(tabId: number, frameId?: number, documentId?: string): Promise<AgentConnection[]> {
+  const current = [...agentConnections.values()].filter(
+    (connection) => connection.tabId === tabId && (frameId === undefined || connection.frameId === frameId) && (documentId === undefined || connection.documentId === documentId),
   );
+  if (current.length > 0) return current;
+
+  return new Promise<AgentConnection[]>((resolve) => {
+    const waiter: AgentWaiter = {
+      tabId,
+      ...(frameId === undefined ? {} : { frameId }),
+      ...(documentId === undefined ? {} : { documentId }),
+      timer: setTimeout(() => {
+        const index = agentWaiters.indexOf(waiter);
+        if (index >= 0) agentWaiters.splice(index, 1);
+        resolve([...agentConnections.values()].filter(
+          (connection) => connection.tabId === tabId && (frameId === undefined || connection.frameId === frameId) && (documentId === undefined || connection.documentId === documentId),
+        ));
+      }, AGENT_CONNECTION_TIMEOUT_MS),
+      resolve,
+    };
+    agentWaiters.push(waiter);
+  });
+}
+
+function notifyAgentWaiters(): void {
+  for (let index = agentWaiters.length - 1; index >= 0; index -= 1) {
+    const waiter = agentWaiters[index];
+    if (!waiter) continue;
+    const connections = [...agentConnections.values()].filter(
+      (connection) => connection.tabId === waiter.tabId && (waiter.frameId === undefined || connection.frameId === waiter.frameId) && (waiter.documentId === undefined || connection.documentId === waiter.documentId),
+    );
+    if (connections.length === 0) continue;
+    clearTimeout(waiter.timer);
+    agentWaiters.splice(index, 1);
+    waiter.resolve(connections);
+  }
 }
 
 async function resolveSessionTab(requestedTabId?: number): Promise<number> {
@@ -255,6 +404,18 @@ async function resolveSessionTab(requestedTabId?: number): Promise<number> {
   if (!sessionState.enabled || sessionState.tabId === null) throw new Error("SESSION_NOT_AUTHORIZED");
   if (requestedTabId !== undefined && requestedTabId !== sessionState.tabId) {
     throw new Error("TAB_NOT_AUTHORIZED");
+  }
+  try {
+    const tab = await chrome.tabs.get(sessionState.tabId);
+    const currentOrigin = originFromUrl(tab.url);
+    if (sessionState.origin && currentOrigin && sessionState.origin !== currentOrigin) {
+      await clearPersistedSession();
+      throw new Error("SESSION_NOT_AUTHORIZED");
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message === "SESSION_NOT_AUTHORIZED") throw error;
+    await clearPersistedSession();
+    throw new Error("SESSION_NOT_AUTHORIZED");
   }
   return sessionState.tabId;
 }
@@ -319,37 +480,41 @@ async function findPage(payload: FindRequest): Promise<FindResult> {
 
 async function scrollPage(payload: ScrollRequest): Promise<Record<string, unknown>> {
   const tabId = await resolveSessionTab(payload.tabId);
-  await ensureAgents(tabId);
-  const connection = (await waitForAgents(tabId, payload.frameId))[0] ?? findAgent(tabId, payload.frameId);
-  if (!connection) throw new Error("NO_PAGE_AGENT");
-  const result = await scheduleAgentRequest(connection, "scroll", payload);
-  return { tabId, frameId: connection.frameId, ...result };
+  return phase5.semanticMutation(tabId, async () => {
+    await ensureAgents(tabId);
+    const connection = (await waitForAgents(tabId, payload.frameId))[0] ?? findAgent(tabId, payload.frameId);
+    if (!connection) throw new Error("NO_PAGE_AGENT");
+    const result = await scheduleAgentRequest(connection, "scroll", payload);
+    return { tabId, frameId: connection.frameId, ...result };
+  });
 }
 
 async function actPage(payload: ActRequest): Promise<Record<string, unknown>> {
   const tabId = await resolveSessionTab(payload.tabId);
-  await ensureAgents(tabId);
-  const connection = (await waitForAgents(tabId, payload.frameId))[0] ?? findAgent(tabId, payload.frameId);
-  if (!connection) throw new Error("NO_PAGE_AGENT");
+  return phase5.semanticMutation(tabId, async () => {
+    await ensureAgents(tabId);
+    const connection = (await waitForAgents(tabId, payload.frameId))[0] ?? findAgent(tabId, payload.frameId);
+    if (!connection) throw new Error("NO_PAGE_AGENT");
 
-  const prepared = await scheduleAgentRequest(connection, "act_prepare", payload);
-  const preparedAction = prepared.action as Record<string, unknown> | undefined;
-  if (!preparedAction) throw new Error("INVALID_AGENT_ACTION");
-  if (preparedAction.execution !== "native") {
-    const logical = await scheduleAgentRequest(connection, "act_logical", payload);
-    return { tabId, frameId: connection.frameId, ...logical };
-  }
+    const prepared = await scheduleAgentRequest(connection, "act_prepare", payload);
+    const preparedAction = prepared.action as Record<string, unknown> | undefined;
+    if (!preparedAction) throw new Error("INVALID_AGENT_ACTION");
+    if (preparedAction.execution !== "native") {
+      const logical = await scheduleAgentRequest(connection, "act_logical", payload);
+      return { tabId, frameId: connection.frameId, ...logical };
+    }
 
-  const nativeInput = preparedAction.nativeInput as Record<string, unknown> | undefined;
-  if (!nativeInput) throw new Error("INVALID_NATIVE_PLAN");
-  const plan = {
-    ...(nativeInput as unknown as import("../observation/types.js").NativeInputPlan),
-    frameId: connection.frameId,
-  };
-  const controller = getDebuggerController();
-  await controller.click(tabId, plan);
-  const verified = await scheduleAgentRequest(connection, "act_verify", { ...payload, phase: "verify" });
-  return { tabId, frameId: connection.frameId, ...verified };
+    const nativeInput = preparedAction.nativeInput as Record<string, unknown> | undefined;
+    if (!nativeInput) throw new Error("INVALID_NATIVE_PLAN");
+    const plan = {
+      ...(nativeInput as unknown as import("../observation/types.js").NativeInputPlan),
+      frameId: connection.frameId,
+    };
+    const controller = getDebuggerController();
+    await controller.click(tabId, plan);
+    const verified = await scheduleAgentRequest(connection, "act_verify", { ...payload, phase: "verify" });
+    return { tabId, frameId: connection.frameId, ...verified };
+  });
 }
 
 async function waitPage(payload: WaitRequest): Promise<Record<string, unknown>> {
@@ -369,6 +534,7 @@ function getDebuggerController(): DebuggerController {
 
 async function sessionStatus(): Promise<Record<string, unknown>> {
   await restoreSession();
+  const features = await chrome.storage.local.get({ visualCaptureEnabled: false, visualClickEnabled: false, pageNativeEnabled: false });
   const tabId = sessionState.tabId;
   const agentCount = tabId === null ? 0 : [...agentConnections.values()].filter((connection) => connection.tabId === tabId).length;
   return {
@@ -378,11 +544,26 @@ async function sessionStatus(): Promise<Record<string, unknown>> {
     agentCount,
     bridgeConnected: authenticated,
     debuggerAttached: tabId !== null && debuggerController?.isAttached(tabId) === true,
+    phase5: {
+      visualCaptureEnabled: features.visualCaptureEnabled === true,
+      visualClickEnabled: features.visualClickEnabled === true,
+      pageNativeEnabled: features.pageNativeEnabled === true,
+      visionDefault: false,
+    },
   };
 }
 
 async function handleBridgeRequest(request: BridgeRequest): Promise<Record<string, unknown>> {
   switch (request.method) {
+    case "visual_regions": return phase5.regions(request.payload.tabId);
+    case "visual_capture": return phase5.capture(request.payload as VisualCaptureRequest);
+    case "visual_click": return phase5.click(request.payload as VisualClickRequest);
+    case "native_tools": return phase5.nativeTools(request.payload as NativeToolsRequest);
+    case "native_call": return phase5.nativeCall(request.payload as NativeCallRequest);
+    case "native_result":
+      await resolveSessionTab();
+      return phase5.reviews.result(request.payload.receiptId);
+    case "batch_read": return phase5.batch(request.payload as BatchReadRequest);
     case "ping":
       return { nonce: request.payload.nonce, clientTime: new Date().toISOString() };
     case "session_status":
@@ -413,9 +594,15 @@ function handleBridgeMessage(messageText: string): void {
 
   if (message.kind === "response") {
     if (message.id === handshakeRequestId) {
-      if (!message.ok || message.method !== "hello" || message.payload.protocolVersion !== 1) {
-        authBlocked = true;
+      if (!message.ok) {
+        const terminalAuthFailure = new Set(["AUTH_FAILED", "CLIENT_ID_MISMATCH", "INVALID_CLIENT", "UNSUPPORTED_PROTOCOL_VERSION"]);
+        authBlocked = terminalAuthFailure.has(message.error.code);
         closeBridgeSocket("pairing rejected");
+        return;
+      }
+      if (message.method !== "hello" || message.payload.protocolVersion !== 1) {
+        authBlocked = true;
+        closeBridgeSocket("invalid broker handshake");
         return;
       }
       authenticated = true;
@@ -453,7 +640,7 @@ async function connectToBroker(): Promise<void> {
         clientType: "extension",
         clientId: chrome.runtime.id,
         token: settings.pairingToken,
-        capabilities: ["phase1.ping", "phase2.observe", "phase3.act", "phase4.frames", "phase4.shadow-dom"],
+        capabilities: ["phase1.ping", "phase2.observe", "phase3.act", "phase4.frames", "phase4.shadow-dom", "phase5.visual", "phase5.webmcp", "phase5.batch-read"],
       });
       handshakeRequestId = hello.id;
       sendBridge(hello);
@@ -480,22 +667,41 @@ async function connectToBroker(): Promise<void> {
 }
 
 async function toggleSession(tabId: number): Promise<void> {
+  await restoreSession();
+  phase5.revoke();
   if (sessionState.enabled && sessionState.tabId === tabId) {
-    sessionState = { enabled: false, tabId: null, authorizedAt: null };
+    sessionState = { enabled: false, tabId: null, authorizedAt: null, origin: null };
+    chrome.action.setBadgeText({ text: "" });
     await persistSession();
     closeAgentsForTab(tabId);
     await debuggerController?.detach(tabId);
     return;
   }
 
-  sessionState = { enabled: true, tabId, authorizedAt: new Date().toISOString() };
-  await persistSession();
+  if (sessionState.tabId !== null) {
+    const previousTabId = sessionState.tabId;
+    sessionState = { enabled: false, tabId: null, authorizedAt: null, origin: null };
+    closeAgentsForTab(previousTabId);
+    await debuggerController?.detach(previousTabId).catch(() => undefined);
+  }
+  const tab = await chrome.tabs.get(tabId);
+  const origin = originFromUrl(tab.url);
+  sessionState = { enabled: true, tabId, authorizedAt: new Date().toISOString(), origin };
+  chrome.action.setBadgeText({ text: "ON" });
+  chrome.action.setBadgeBackgroundColor({ color: "#00FF00" });
   try {
     await chrome.permissions.request({ permissions: ["debugger"] });
   } catch {
     // Semantic observation remains available without optional debugger access.
   }
-  await ensureAgents(tabId);
+  try {
+    await ensureAgents(tabId);
+  } catch (error) {
+    sessionState = { enabled: false, tabId: null, authorizedAt: null, origin: null };
+    chrome.action.setBadgeText({ text: "" });
+    throw error;
+  }
+  await persistSession();
   void connectToBroker();
 }
 
@@ -521,6 +727,7 @@ chrome.runtime.onConnect.addListener((port) => {
   const previous = agentConnections.get(key);
   previous?.port.disconnect();
   agentConnections.set(key, connection);
+  notifyAgentWaiters();
   port.onMessage.addListener((message: unknown) => {
     if (!isRecord(message)) return;
     if (message.type === "ready") {
@@ -536,7 +743,7 @@ chrome.runtime.onConnect.addListener((port) => {
     clearTimeout(pending.timer);
     const response = message as unknown as AgentResponse;
     if (response.ok) pending.resolve(response.payload);
-    else pending.reject(new Error(`${response.error.code}: ${response.error.message}`));
+    else pending.reject(Object.assign(new Error(response.error.message), { code: response.error.code }));
   });
   port.onDisconnect.addListener(() => {
     if (agentConnections.get(key)?.port === port) agentConnections.delete(key);
@@ -555,10 +762,48 @@ chrome.action.onClicked.addListener((tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  if (sessionState.tabId === tabId) phase5.invalidateVisual(tabId);
   closeAgentsForTab(tabId);
   if (sessionState.tabId === tabId) {
-    sessionState = { enabled: false, tabId: null, authorizedAt: null };
-    void persistSession();
+    void clearPersistedSession();
+  }
+});
+
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if (sessionState.tabId === tabId && (change.status === "loading" || change.url)) phase5.invalidateVisual(tabId);
+  if (sessionState.tabId === tabId && change.url && originFromUrl(change.url) !== sessionState.origin) {
+    closeAgentsForTab(tabId);
+    void clearPersistedSession();
+  }
+});
+
+chrome.debugger?.onDetach.addListener((source) => {
+  // A user cancelling Chrome's debugging banner is a takeover, not permission
+  // to silently reattach and continue a pending visual action.
+  if (source.tabId !== undefined && source.tabId === sessionState.tabId) void clearPersistedSession();
+});
+
+// Approvals are accepted only from our packaged review page, not content scripts
+// or website tool results. No externally_connectable permission is declared.
+chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
+  if (!isRecord(message) || message.type !== "phase5-review") return;
+  if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("review.html")) {
+    respond({ ok: false, error: "Review page required" });
+    return;
+  }
+  try {
+    if (message.action === "list") respond({ ok: true, reviews: phase5.reviews.listForUi() });
+    else if (typeof message.id === "string" && ["approve", "deny", "share", "discard"].includes(String(message.action))) {
+      phase5.reviews.decide(message.id, message.action as "approve" | "deny" | "share" | "discard");
+      respond({ ok: true });
+    } else respond({ ok: false, error: "Invalid review operation" });
+  } catch { respond({ ok: false, error: "This review is no longer available" }); }
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && ["visualCaptureEnabled", "visualClickEnabled", "pageNativeEnabled", "pairingToken", "bridgeUrl"].some((key) => key in changes)) {
+    phase5.revoke();
+    if (sessionState.tabId !== null && changes.pageNativeEnabled?.newValue === false) closeAgentsForTab(sessionState.tabId);
   }
 });
 

@@ -6,6 +6,7 @@ import type {
   WaitCondition,
   WaitRequest,
 } from "./observation/types.js";
+import { isPhase5Method, parsePhase5Payload, type Phase5Method, type Phase5Payloads } from "./phase5/schemas.js";
 
 export const BRIDGE_PROTOCOL_VERSION = 1 as const;
 // Semantic snapshots are structured data rather than raw screenshots, but a
@@ -13,7 +14,7 @@ export const BRIDGE_PROTOCOL_VERSION = 1 as const;
 // envelope so the bridge remains usable without becoming an unbounded pipe.
 export const MAX_BRIDGE_MESSAGE_BYTES = 1024 * 1024;
 
-export type BridgeMethod = "hello" | "ping" | "session_status" | "observe" | "find" | "scroll" | "act" | "wait";
+export type BridgeMethod = "hello" | "ping" | "session_status" | "observe" | "find" | "scroll" | "act" | "wait" | Phase5Method;
 
 export interface HelloPayload {
   protocolVersion: typeof BRIDGE_PROTOCOL_VERSION;
@@ -40,7 +41,7 @@ export type BridgePayloadByMethod = {
   scroll: ScrollRequest;
   act: ActRequest;
   wait: WaitRequest;
-};
+} & Phase5Payloads;
 
 export type BridgeRequest<M extends BridgeMethod = BridgeMethod> = M extends BridgeMethod
   ? {
@@ -143,7 +144,7 @@ function readProtocolVersion(record: Record<string, unknown>): typeof BRIDGE_PRO
 
 function readMethod(value: unknown): BridgeMethod {
   const methods: readonly BridgeMethod[] = ["hello", "ping", "session_status", "observe", "find", "scroll", "act", "wait"];
-  if (typeof value !== "string" || !methods.includes(value as BridgeMethod)) {
+  if (typeof value !== "string" || (!methods.includes(value as BridgeMethod) && !isPhase5Method(value))) {
     throw new BridgeProtocolError("UNKNOWN_METHOD", "Unknown bridge method");
   }
   return value as BridgeMethod;
@@ -307,6 +308,7 @@ function readSessionStatusPayload(value: unknown): SessionStatusPayload {
 }
 
 function readPayload<M extends BridgeMethod>(method: M, value: unknown): BridgePayloadByMethod[M] {
+  if (isPhase5Method(method)) return parsePhase5Payload(method, value) as BridgePayloadByMethod[M];
   switch (method) {
     case "hello": return readHelloPayload(value) as BridgePayloadByMethod[M];
     case "ping": return readPingPayload(value) as BridgePayloadByMethod[M];
@@ -317,6 +319,7 @@ function readPayload<M extends BridgeMethod>(method: M, value: unknown): BridgeP
     case "act": return readActPayload(value) as BridgePayloadByMethod[M];
     case "wait": return readWaitPayload(value) as BridgePayloadByMethod[M];
   }
+  throw new BridgeProtocolError("UNKNOWN_METHOD", "Unknown bridge method");
 }
 
 function readRequest(value: Record<string, unknown>): BridgeRequest {

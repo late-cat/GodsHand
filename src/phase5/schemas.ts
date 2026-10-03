@@ -1,0 +1,56 @@
+import { z } from "zod";
+
+const tabId = z.number().int().positive().max(2_147_483_647).optional();
+const frameId = z.number().int().nonnegative().max(2_147_483_647).optional();
+const id = z.string().min(1).max(128);
+export const rectSchema = z.object({
+  x: z.number().finite().min(0).max(32_768),
+  y: z.number().finite().min(0).max(32_768),
+  width: z.number().finite().positive().max(32_768),
+  height: z.number().finite().positive().max(32_768),
+}).strict();
+
+export const phase5Schemas = {
+  visual_regions: z.object({ tabId }).strict(),
+  visual_capture: z.object({
+    tabId,
+    reason: z.enum(["non_semantic_surface", "ambiguous_layout", "verification"]),
+    crop: rectSchema.optional(),
+    maxWidth: z.number().int().min(320).max(2048).optional(),
+    quality: z.number().int().min(40).max(90).optional(),
+    annotate: z.boolean().optional(),
+    masks: z.array(rectSchema).max(64).optional(),
+  }).strict(),
+  visual_click: z.object({
+    tabId, captureId: id, actionId: id,
+    x: z.number().finite().min(0).max(32_768),
+    y: z.number().finite().min(0).max(32_768),
+  }).strict(),
+  native_tools: z.object({ tabId, frameId }).strict(),
+  native_call: z.object({ tabId, frameId, toolId: id, invocationId: id, input: z.record(z.string(), z.unknown()) }).strict(),
+  native_result: z.object({ receiptId: id }).strict(),
+  batch_read: z.object({
+    tabId,
+    operations: z.array(z.discriminatedUnion("method", [
+      z.object({ method: z.literal("observe"), frameId, query: z.string().max(256).optional(), role: z.string().max(64).optional(), limit: z.number().int().min(1).max(100).optional() }).strict(),
+      z.object({ method: z.literal("find"), frameId, query: z.string().min(1).max(256), role: z.string().max(64).optional(), limit: z.number().int().min(1).max(100).optional() }).strict(),
+      z.object({ method: z.literal("native_tools"), frameId }).strict(),
+    ])).min(1).max(3),
+  }).strict(),
+} as const;
+
+export type Phase5Method = keyof typeof phase5Schemas;
+export type Phase5Payloads = { [M in Phase5Method]: z.infer<(typeof phase5Schemas)[M]> };
+export function isPhase5Method(method: string): method is Phase5Method {
+  return Object.hasOwn(phase5Schemas, method);
+}
+
+export function parsePhase5Payload<M extends Phase5Method>(method: M, input: unknown): Phase5Payloads[M] {
+  const result = phase5Schemas[method].safeParse(input);
+  if (!result.success) {
+    throw Object.assign(new Error(`Invalid ${method} arguments`), { code: "INVALID_FIELD" });
+  }
+  // Remove explicit undefined members at the transport boundary, not by weakening
+  // the shared contracts. Input is JSON by the time it reaches this function.
+  return JSON.parse(JSON.stringify(result.data)) as Phase5Payloads[M];
+}

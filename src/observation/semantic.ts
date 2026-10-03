@@ -237,6 +237,7 @@ export class SemanticCollector {
   private readonly observedRoots = new WeakSet<Node>();
   private readonly mutationObserver: MutationObserver;
   private readonly resizeObserver: ResizeObserver | null;
+  private readonly observedRects = new WeakMap<Element, string>();
   private readonly snapshotId = randomDocumentId();
   private nextRef = 1;
   private revision = 0;
@@ -253,16 +254,26 @@ export class SemanticCollector {
     });
     this.resizeObserver = typeof ResizeObserver === "undefined"
       ? null
-      : new ResizeObserver(() => this.markDirty());
+      : new ResizeObserver((entries) => {
+          let changed = false;
+          for (const entry of entries) {
+            const rect = entry.target.getBoundingClientRect();
+            const signature = `${rect.x}:${rect.y}:${rect.width}:${rect.height}`;
+            const previous = this.observedRects.get(entry.target);
+            this.observedRects.set(entry.target, signature);
+            if (previous !== undefined && previous !== signature) changed = true;
+          }
+          if (changed) this.markDirty();
+        });
     this.observeRoot(document);
-    document.addEventListener("input", () => (this.dirty = true), true);
-    document.addEventListener("change", () => (this.dirty = true), true);
-    document.addEventListener("focusin", () => (this.dirty = true), true);
-    document.addEventListener("focusout", () => (this.dirty = true), true);
+    document.addEventListener("input", () => this.markDirty(), true);
+    document.addEventListener("change", () => this.markDirty(), true);
+    document.addEventListener("focusin", () => this.markDirty(), true);
+    document.addEventListener("focusout", () => this.markDirty(), true);
     window.addEventListener("popstate", () => this.markDirty());
     window.addEventListener("hashchange", () => this.markDirty());
-    window.addEventListener("resize", () => (this.dirty = true), { passive: true });
-    window.addEventListener("scroll", () => (this.dirty = true), { passive: true, capture: true });
+    window.addEventListener("resize", () => this.markDirty(), { passive: true });
+    window.addEventListener("scroll", () => this.markDirty(), { passive: true, capture: true });
   }
 
   public observe(options: ObserveOptions = {}): SemanticSnapshot {
@@ -276,7 +287,7 @@ export class SemanticCollector {
     const nodes: SemanticNode[] = [];
     let omittedNodeCount = 0;
     this.refToElement.clear();
-    this.revision += 1;
+    if (this.currentSnapshot === null || dirtyAtStart) this.revision += 1;
 
     for (const candidate of candidates) {
       if (!isInteractive(candidate.element)) continue;
@@ -334,6 +345,9 @@ export class SemanticCollector {
       throw new SemanticResolutionError("STALE_SNAPSHOT", "snapshot belongs to a different document");
     }
     if (revision !== undefined && snapshot.revision !== revision) {
+      throw new SemanticResolutionError("STALE_SNAPSHOT", "page changed after the target was observed");
+    }
+    if (revision !== undefined && this.dirty) {
       throw new SemanticResolutionError("STALE_SNAPSHOT", "page changed after the target was observed");
     }
     const element = this.refToElement.get(ref);
@@ -395,9 +409,10 @@ export class SemanticCollector {
   }
 
   private describe(element: Element, shadowPath: string[], includeValues: boolean): SemanticNode | null {
-    this.resizeObserver?.observe(element);
     const rects = Array.from(element.getClientRects()).map(toBounds);
     const rect = element.getBoundingClientRect();
+    this.observedRects.set(element, `${rect.x}:${rect.y}:${rect.width}:${rect.height}`);
+    this.resizeObserver?.observe(element);
     const role = getRole(element);
     const name = getAccessibleName(element, role);
     const sensitive = isSensitiveElement(element);

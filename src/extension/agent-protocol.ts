@@ -8,7 +8,8 @@ import type {
   WaitCondition,
 } from "../observation/types.js";
 
-export type AgentMethod = "observe" | "find" | "scroll" | "act_prepare" | "act_logical" | "act_verify" | "wait";
+export type AgentMethod = "observe" | "find" | "scroll" | "act_prepare" | "act_logical" | "act_verify" | "wait"
+  | "visual_probe" | "visual_prepare" | "native_tools" | "native_call";
 
 export interface AgentRequest {
   type: "request";

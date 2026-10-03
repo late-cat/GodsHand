@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { BridgeServer } from "./bridge.js";
 import type { ActRequest, FindRequest, ObserveRequest, ScrollRequest, WaitCondition, WaitRequest } from "./observation/types.js";
+import { registerPhase5Tools, TIERED_POLICY } from "./phase5/mcp.js";
 
 function textResult(value: unknown) {
   return {
@@ -47,7 +48,7 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
   const server = new McpServer({
     name: "gods-hand",
     version: "0.1.0",
-  });
+  }, { instructions: TIERED_POLICY });
 
   server.registerTool(
     "bridge_health",
@@ -193,7 +194,7 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
     "page_act",
     {
       title: "Act on a semantic control",
-      description: "Resolve a current semantic reference, verify it, and perform a typed click, fill, select, key, or scroll action. Native clicks require optional debugger permission.",
+      description: "Resolve a current semantic reference, verify it, and perform a typed click, fill, select, key, or scroll action. Native clicks use the extension's debugger permission.",
       inputSchema: {
         ...tabContextSchema,
         actionId: z.string().min(1).max(128),
@@ -257,5 +258,6 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
     },
   );
 
+  registerPhase5Tools(server, bridge);
   return server;
 }

@@ -1,4 +1,5 @@
 import type { NativeInputPlan } from "../observation/types.js";
+import type { VisualProbe } from "../phase5/types.js";
 
 interface DebuggerEventSource {
   tabId?: number;
@@ -22,6 +23,7 @@ export class CdpInputError extends Error {
 
 export class DebuggerController {
   private readonly attachedTabs = new Set<number>();
+  private readonly attaching = new Map<number, Promise<void>>();
   private readonly childSessions = new Map<string, DebuggerChildSession>();
 
   public constructor() {
@@ -38,9 +40,18 @@ export class DebuggerController {
   }
 
   public async attach(tabId: number): Promise<void> {
+    const pending = this.attaching.get(tabId);
+    if (pending) return pending;
     if (this.attachedTabs.has(tabId)) return;
+    const work = this.attachOnce(tabId);
+    this.attaching.set(tabId, work);
+    try { await work; }
+    finally { this.attaching.delete(tabId); }
+  }
+
+  private async attachOnce(tabId: number): Promise<void> {
     try {
-      await chrome.debugger.attach({ tabId }, "0.1");
+      await chrome.debugger.attach({ tabId }, "1.3");
       this.attachedTabs.add(tabId);
       await chrome.debugger.sendCommand({ tabId }, "Target.setAutoAttach", {
         autoAttach: true,
@@ -66,11 +77,32 @@ export class DebuggerController {
     }
   }
 
-  public async click(tabId: number, plan: NativeInputPlan): Promise<void> {
+  /** Captures only this authorized tab's viewport. Caller MUST redact before export. */
+  public async captureViewport(tabId: number, probe: VisualProbe): Promise<string> {
+    await this.attach(tabId);
+    const metrics = await chrome.debugger.sendCommand({ tabId }, "Page.getLayoutMetrics") as {
+      cssVisualViewport?: { pageX: number; pageY: number; scale: number };
+    } | undefined;
+    const viewport = metrics?.cssVisualViewport;
+    if (!viewport || Math.abs(viewport.pageX - probe.scrollX) > 1 || Math.abs(viewport.pageY - probe.scrollY) > 1 || Math.abs(viewport.scale - 1) > 0.001) {
+      throw new CdpInputError("VISUAL_VIEWPORT_CHANGED", "Capture viewport no longer matches the privacy scan");
+    }
+    const response = await chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", {
+      format: "png", fromSurface: true, captureBeyondViewport: false,
+      clip: { x: probe.scrollX, y: probe.scrollY, width: probe.viewport.width, height: probe.viewport.height, scale: 1 },
+    }) as { data?: unknown } | undefined;
+    if (typeof response?.data !== "string" || response.data.length === 0 || response.data.length > 32 * 1024 * 1024) {
+      throw new CdpInputError("VISUAL_CAPTURE_FAILED", "Viewport screenshot is unavailable or exceeds the local limit");
+    }
+    return response.data;
+  }
+
+  public async click(tabId: number, plan: NativeInputPlan, guard?: () => Promise<void>): Promise<void> {
     if (!plan.complete || plan.coordinateSpace !== "top-viewport-css-px") {
       throw new CdpInputError("FRAME_COORDINATE_UNAVAILABLE", "target coordinate is not in the top-level viewport space");
     }
     await this.attach(tabId);
+    await guard?.();
     const target = { tabId };
     try {
       await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
@@ -79,6 +111,9 @@ export class DebuggerController {
         y: plan.y,
         pointerType: "mouse",
       });
+      // Hover can change layout. Phase 5 rechecks its document and capture lease
+      // after moving the pointer and immediately before pressing the button.
+      await guard?.();
       await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
         type: "mousePressed",
         x: plan.x,
