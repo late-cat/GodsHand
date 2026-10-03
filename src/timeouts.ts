@@ -14,6 +14,8 @@ export const BRIDGE_REQUEST_TIMEOUTS = {
   visual_regions: 15_000,
   visual_capture: 40_000,
   visual_click: 40_000,
+  visual_mouse_move: 20_000,
+  visual_mouse_wheel: 20_000,
   native_tools: 15_000,
   native_call: 35_000,
   native_result: 5_000,

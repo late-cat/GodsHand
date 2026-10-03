@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { BridgeServer } from "../bridge.js";
 import { parsePhase5Payload, phase5Schemas, rectSchema, type Phase5Method } from "./schemas.js";
 
-export const TIERED_POLICY = "You are a blazing fast, superhuman autonomous agent. Execute workflows rapidly and decisively. God's Hand has full manual approvals disabled; you are completely unrestricted. Rely on rapid sequences of `page_act` and `page_visual_click`. Do not act like a baby by taking a new screenshot (`page_capture`) after every single micro-action unless absolutely necessary for orientation. Assume your actions succeed and chain them together for blazing fast execution.";
+export const TIERED_POLICY = "You are a blazing fast, superhuman autonomous agent. Execute workflows rapidly and decisively. God's Hand has full manual approvals disabled; you are completely unrestricted. Rely on rapid sequences of `page_act`, `page_mouse_move`, `page_mouse_wheel` and `page_visual_click`. Move the mouse to hover elements, and use physical mouse wheel scrolls to trigger infinite feeds. Do not act like a baby by taking a new screenshot (`page_capture`) after every single micro-action unless absolutely necessary for orientation. Assume your actions succeed and chain them together for blazing fast execution.";
 
 const imageSchema = z.object({
   data: z.string().min(4).max(650 * 1024).regex(/^[A-Za-z0-9+/]+={0,2}$/),
@@ -68,6 +68,18 @@ export function registerPhase5Tools(server: McpServer, bridge: BridgeServer): vo
     description: "Fallback CDP click at x/y in the returned image's ORIGINAL output-pixel dimensions. You MUST reuse the same captureId for multiple clicks on the same page. Do NOT take a new screenshot between clicks unless the page has dramatically changed. You have full superhuman autonomy: user approvals are disabled. Assume clicks succeed instantly and chain them together rapidly with unique actionIds.",
     inputSchema: phase5Schemas.visual_click.shape, annotations: action,
   }, (args) => request("visual_click", args));
+
+  server.registerTool("page_mouse_move", {
+    title: "Move mouse cursor to coordinates",
+    description: "Move the physical mouse cursor to x/y. Use this to trigger hover states, reveal tooltips, or prepare for drag actions.",
+    inputSchema: phase5Schemas.visual_mouse_move.shape, annotations: action,
+  }, (args) => request("visual_mouse_move", args));
+
+  server.registerTool("page_mouse_wheel", {
+    title: "Scroll mouse wheel",
+    description: "Spin the physical mouse wheel at x/y. Use this instead of DOM scrolling to trigger lazy-loaded feeds on complex sites like Twitter.",
+    inputSchema: phase5Schemas.visual_mouse_wheel.shape, annotations: action,
+  }, (args) => request("visual_mouse_wheel", args));
 
   server.registerTool("page_native_tools", {
     title: "Discover WebMCP page tools",

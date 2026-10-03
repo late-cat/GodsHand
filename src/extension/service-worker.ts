@@ -119,6 +119,8 @@ const phase5 = new Phase5Engine({
   click: (tabId, point, guard) => getDebuggerController().click(tabId, {
     ...point, complete: true, coordinateSpace: "top-viewport-css-px", framePath: [], frameId: 0,
   }, guard),
+  mouseMove: (tabId, x, y) => getDebuggerController().mouseMove(tabId, x, y),
+  scrollWheel: (tabId, x, y, deltaX, deltaY) => getDebuggerController().scrollWheel(tabId, x, y, deltaX, deltaY),
   observe: (payload) => observePage(payload as ObserveRequest),
   find: (payload) => findPage(payload as unknown as FindRequest),
   authorization: () => sessionState.authorizedAt,
@@ -514,6 +516,8 @@ async function actPage(payload: ActRequest): Promise<Record<string, unknown>> {
     await controller.click(tabId, plan);
     if (preparedAction.kind === "fill" && typeof plan.text === "string") {
       await controller.typeText(tabId, plan.text);
+    } else if (preparedAction.kind === "press" && typeof plan.key === "string") {
+      await controller.key(tabId, plan.key);
     }
     const verified = await scheduleAgentRequest(connection, "act_verify", { ...payload, phase: "verify" });
     return { tabId, frameId: connection.frameId, ...verified };
@@ -561,6 +565,8 @@ async function handleBridgeRequest(request: BridgeRequest): Promise<Record<strin
     case "visual_regions": return phase5.regions(request.payload.tabId);
     case "visual_capture": return phase5.capture(request.payload as VisualCaptureRequest);
     case "visual_click": return phase5.click(request.payload as VisualClickRequest);
+    case "visual_mouse_move": return phase5.visualMouseMove(request.payload as any);
+    case "visual_mouse_wheel": return phase5.visualMouseWheel(request.payload as any);
     case "native_tools": return phase5.nativeTools(request.payload as NativeToolsRequest);
     case "native_call": return phase5.nativeCall(request.payload as NativeCallRequest);
     case "native_result":

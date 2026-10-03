@@ -332,7 +332,7 @@ export class SemanticCollector {
 
   public find(options: FindOptions): SemanticSnapshot {
     return this.observe({
-      query: options.query,
+      ...(options.query === undefined ? {} : { query: options.query }),
       ...(options.role === undefined ? {} : { role: options.role }),
       ...(options.limit === undefined ? {} : { limit: options.limit }),
       ...(options.includeOffscreen === undefined ? {} : { includeOffscreen: options.includeOffscreen }),

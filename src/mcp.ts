@@ -137,7 +137,7 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
       description: "Find semantic controls by accessible name or role without changing the page.",
       inputSchema: {
         ...tabContextSchema,
-        query: z.string().min(1).max(256),
+        query: z.string().max(256).optional(),
         role: z.string().max(64).optional(),
         limit: z.number().int().min(1).max(100).optional(),
         includeOffscreen: z.boolean().optional(),
@@ -147,7 +147,7 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
     async (args) => {
       try {
         const payload: FindRequest = {
-          query: args.query,
+          ...(args.query === undefined ? {} : { query: args.query }),
           ...(args.tabId === undefined ? {} : { tabId: args.tabId }),
           ...(args.frameId === undefined ? {} : { frameId: args.frameId }),
           ...(args.role === undefined ? {} : { role: args.role }),
@@ -203,7 +203,7 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
         snapshotId: z.string().max(128).optional(),
         revision: z.number().int().min(0).optional(),
         inputMode: z.enum(["native", "logical"]).optional(),
-        value: z.string().max(8_000).optional(),
+        value: z.string().max(100_000).optional(),
         key: z.string().max(128).optional(),
         expected: conditionSchema.optional(),
       },

@@ -382,7 +382,7 @@ class PageAgentRuntime {
     const resolved = this.collector.resolve(request.ref, request.snapshotId, request.revision);
     const beforeRevision = resolved.snapshot.revision;
 
-    if ((request.kind !== "click" && request.kind !== "fill") || request.inputMode === "logical") {
+    if ((request.kind !== "click" && request.kind !== "fill" && request.kind !== "press") || request.inputMode === "logical") {
       return { action: { status: "prepared", actionId: request.actionId, kind: request.kind, ref: request.ref, execution: "logical", beforeRevision, afterRevision: beforeRevision } satisfies ActionResult };
     }
 
@@ -411,6 +411,7 @@ class PageAgentRuntime {
           x: point.x,
           y: point.y,
           ...(request.kind === "fill" && request.value !== undefined ? { text: request.value } : {}),
+          ...(request.kind === "press" && request.key !== undefined ? { key: request.key } : {}),
           framePath: point.framePath,
         },
         beforeRevision,

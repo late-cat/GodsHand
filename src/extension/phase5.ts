@@ -16,6 +16,8 @@ export interface Phase5Host {
   attach(tabId: number): Promise<void>;
   capture(tabId: number, probe: VisualProbe): Promise<string>;
   click(tabId: number, point: Point, guard: () => Promise<void>): Promise<void>;
+  mouseMove(tabId: number, x: number, y: number): Promise<void>;
+  scrollWheel(tabId: number, x: number, y: number, deltaX: number, deltaY: number): Promise<void>;
   observe(payload: Record<string, unknown>): Promise<unknown>;
   find(payload: Record<string, unknown>): Promise<unknown>;
   authorization(): string | null;
@@ -230,6 +232,22 @@ export class Phase5Engine {
         this.reviews.unknown(approval.receiptId);
         return this.reviews.result(approval.receiptId);
       }
+    });
+  }
+
+  public async visualMouseMove(request: { tabId?: number; x: number; y: number }): Promise<Record<string, unknown>> {
+    const tabId = await this.host.resolveTab(request.tabId);
+    return this.exclusive(tabId, async () => {
+      await this.host.mouseMove(tabId, request.x, request.y);
+      return { status: "moved", x: request.x, y: request.y, execution: "native", untrustedContent: true };
+    });
+  }
+
+  public async visualMouseWheel(request: { tabId?: number; x: number; y: number; deltaX: number; deltaY: number }): Promise<Record<string, unknown>> {
+    const tabId = await this.host.resolveTab(request.tabId);
+    return this.exclusive(tabId, async () => {
+      await this.host.scrollWheel(tabId, request.x, request.y, request.deltaX, request.deltaY);
+      return { status: "scrolled", x: request.x, y: request.y, deltaX: request.deltaX, deltaY: request.deltaY, execution: "native", untrustedContent: true };
     });
   }
 

@@ -22,9 +22,16 @@ export const phase5Schemas = {
     masks: z.array(rectSchema).max(64).optional(),
   }).strict(),
   visual_click: z.object({
-    tabId, captureId: id, actionId: id,
+    tabId, captureId: id.optional(), actionId: id,
     x: z.number().finite().min(0).max(32_768),
     y: z.number().finite().min(0).max(32_768),
+  }).strict(),
+  visual_mouse_move: z.object({
+    tabId, x: z.number().finite().min(0).max(32_768), y: z.number().finite().min(0).max(32_768),
+  }).strict(),
+  visual_mouse_wheel: z.object({
+    tabId, x: z.number().finite().min(0).max(32_768), y: z.number().finite().min(0).max(32_768),
+    deltaX: z.number().finite(), deltaY: z.number().finite(),
   }).strict(),
   native_tools: z.object({ tabId, frameId }).strict(),
   native_call: z.object({ tabId, frameId, toolId: id, invocationId: id, input: z.record(z.string(), z.unknown()) }).strict(),

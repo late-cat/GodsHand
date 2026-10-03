@@ -137,6 +137,36 @@ export class DebuggerController {
     }
   }
 
+  public async mouseMove(tabId: number, x: number, y: number): Promise<void> {
+    await this.attach(tabId);
+    try {
+      await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        x,
+        y,
+        pointerType: "mouse",
+      });
+    } catch (error) {
+      throw new CdpInputError("CDP_INPUT_FAILED", error instanceof Error ? error.message : "native mouse move failed");
+    }
+  }
+
+  public async scrollWheel(tabId: number, x: number, y: number, deltaX: number, deltaY: number): Promise<void> {
+    await this.attach(tabId);
+    try {
+      await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
+        type: "mouseWheel",
+        x,
+        y,
+        deltaX,
+        deltaY,
+        pointerType: "mouse",
+      });
+    } catch (error) {
+      throw new CdpInputError("CDP_INPUT_FAILED", error instanceof Error ? error.message : "native mouse wheel failed");
+    }
+  }
+
   public async key(tabId: number, key: string): Promise<void> {
     await this.attach(tabId);
     try {

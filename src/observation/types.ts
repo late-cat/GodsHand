@@ -81,7 +81,7 @@ export interface ObserveOptions {
 }
 
 export interface FindOptions {
-  query: string;
+  query?: string;
   role?: string;
   limit?: number;
   includeOffscreen?: boolean;
@@ -123,6 +123,7 @@ export interface NativeInputPlan {
   x: number;
   y: number;
   text?: string;
+  key?: string;
   framePath: number[];
   frameId?: number;
 }
