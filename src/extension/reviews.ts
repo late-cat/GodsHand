@@ -1,5 +1,10 @@
 /** Only the extension's review page may approve or share. No MCP approval boolean. */
 type ReviewState = "pending" | "approved" | "denied" | "running" | "withheld" | "shared" | "discarded" | "unknown";
+export interface ReviewFailure {
+  errorCode?: string;
+  stage?: string;
+  inputMayHaveBeenDispatched?: boolean;
+}
 export interface ReviewPreview { data: string; width: number; height: number; x: number; y: number }
 interface Review {
   id: string;
@@ -11,6 +16,7 @@ interface Review {
   state: ReviewState;
   result?: Record<string, unknown>;
   preview?: ReviewPreview;
+  failure?: ReviewFailure;
 }
 
 const LEDGER_KEY = "phase5ConsumedRequests";
@@ -82,9 +88,18 @@ export class Phase5Reviews {
     record.state = withhold ? "withheld" : "shared";
   }
 
-  public unknown(id: string): void {
+  public unknown(id: string, details: ReviewFailure = {}): void {
     const record = this.records.get(id);
-    if (record) { record.state = "unknown"; delete record.result; }
+    if (record) {
+      record.state = "unknown";
+      delete record.result;
+      // Keep bounded diagnostics, never the original page/input payload.
+      record.failure = {
+        ...(typeof details.errorCode === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(details.errorCode) ? { errorCode: details.errorCode } : {}),
+        ...(typeof details.stage === "string" && /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(details.stage) ? { stage: details.stage } : {}),
+        ...(typeof details.inputMayHaveBeenDispatched === "boolean" ? { inputMayHaveBeenDispatched: details.inputMayHaveBeenDispatched } : {}),
+      };
+    }
   }
 
   public result(id: string): Record<string, unknown> {
@@ -105,6 +120,7 @@ export class Phase5Reviews {
     }[record.state];
     return {
       status, receiptId: record.id,
+      ...(record.state === "unknown" ? record.failure : {}),
       ...(record.state === "shared" ? { result: record.result, untrustedContent: true } : {}),
       message: record.state === "pending"
         ? "Open God's Hand options → Review requests. Approve there, then repeat the identical request with the same operation ID."
@@ -137,8 +153,9 @@ export class Phase5Reviews {
     } else throw failure("REVIEW_STATE", "Review decision is no longer applicable");
   }
 
-  public revoke(): void {
+  public revoke(tabId?: number): void {
     for (const record of this.records.values()) {
+      if (tabId !== undefined && record.details.tabId !== tabId) continue;
       if (record.state === "running") record.state = "unknown";
       else if (["approved", "pending"].includes(record.state)) record.state = "denied";
       else if (record.state === "withheld" || record.state === "shared") record.state = "discarded";

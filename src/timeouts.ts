@@ -1,11 +1,18 @@
 /**
  * End-to-end budgets for a single browser request. The broker owns the outer
- * budget; the extension budgets are shorter so an extension-side failure is
- * returned before the MCP request is abandoned.
+ * absolute deadline; extension stages cap their budgets against its remaining
+ * time so sequential stages do not each restart the outer request budget.
  */
 export const BRIDGE_REQUEST_TIMEOUTS = {
   ping: 3_000,
   session_status: 5_000,
+  tabs_list: 5_000,
+  target_select: 5_000,
+  action_status: 5_000,
+  input_sequence_start: 10_000,
+  input_sequence_status: 5_000,
+  input_sequence_cancel: 5_000,
+  input_key_press: 15_000,
   observe: 15_000,
   find: 15_000,
   scroll: 15_000,

@@ -18,7 +18,12 @@ function textResult(value: unknown) {
 function failureResult(error: unknown) {
   const code = error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : "BRIDGE_REQUEST_FAILED";
   const message = (error instanceof Error ? error.message : "browser bridge request failed").slice(0, 256);
-  return textResult({ status: "failed", errorCode: code, message });
+  const stage = error instanceof Error && "stage" in error ? error.stage : undefined;
+  const inputMayHaveBeenDispatched = error instanceof Error && "inputMayHaveBeenDispatched" in error ? error.inputMayHaveBeenDispatched : undefined;
+  return { ...textResult({ status: "failed", errorCode: code, message,
+    ...(typeof stage === "string" ? { stage } : {}),
+    ...(typeof inputMayHaveBeenDispatched === "boolean" ? { inputMayHaveBeenDispatched } : {}),
+  }), isError: true };
 }
 
 const tabContextSchema = {
@@ -85,12 +90,12 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
     {
       title: "Browser session status",
       description: "Read whether the user has enabled a tab-scoped God's Hand browser session.",
-      inputSchema: {},
+      inputSchema: { tabId: z.number().int().positive().optional() },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
-    async () => {
+    async (args) => {
       try {
-        return textResult(await bridge.requestExtension("session_status", {}));
+        return textResult(await bridge.requestExtension("session_status", args.tabId === undefined ? {} : { tabId: args.tabId }));
       } catch (error) {
         return failureResult(error);
       }
@@ -194,7 +199,7 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
     "page_act",
     {
       title: "Act on a semantic control",
-      description: "Resolve a current semantic reference, verify it, and perform a typed click, fill, select, key, or scroll action. Native clicks use the extension's debugger permission.",
+      description: "Resolve a current semantic reference, verify it, and perform a typed click, fill, select, key, or scroll action. Native clicks use the extension's debugger permission. actionId is durably claimed once per tab/browser session; repeated arguments return the existing receipt, never another execution. After a timeout read page_action_status with the original actionId instead of replaying it under a new ID.",
       inputSchema: {
         ...tabContextSchema,
         actionId: z.string().min(1).max(128),
@@ -203,7 +208,7 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
         snapshotId: z.string().max(128).optional(),
         revision: z.number().int().min(0).optional(),
         inputMode: z.enum(["native", "logical"]).optional(),
-        value: z.string().max(100_000).optional(),
+        value: z.string().max(8_000).optional(),
         key: z.string().max(128).optional(),
         expected: conditionSchema.optional(),
       },

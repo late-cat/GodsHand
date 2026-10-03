@@ -239,3 +239,111 @@ See [`Implementation_Roadmap.md`](./Implementation_Roadmap.md) for phase gates,
 Phase 5 validation gaps, and remaining packaging/evaluation work. The page-native
 adapter follows Chrome's [WebMCP imperative API documentation](https://developer.chrome.com/docs/ai/webmcp/imperative-api)
 (updated 2026-09-21); runtime availability is feature-detected, not assumed.
+
+## Browser-control upgrade: deadlines, tabs, and timed input
+
+The 2026-10-04 implementation adds Phases 2-4 of
+[`Browser_Control_Implementation_Plan.md`](./Browser_Control_Implementation_Plan.md).
+Authentication, visual masking, and auto-approval were intentionally left in
+the deployment's existing mode; this upgrade does not restore pairing tokens,
+masks, or per-action approval prompts.
+
+### Load the upgraded runtime
+
+1. Run `npm run typecheck && npm run build` from this repository.
+2. Reload the unpacked Chrome extension from `dist/extension` and refresh the
+   intended pages so their page agents use the V3 runtime.
+3. Open the toolbar popup on each desired tab and choose **Enable**. Enable is
+   idempotent; it no longer accidentally toggles an enabled tab off.
+4. Choose **Select** for the control target. The popup shows browser-active and
+   selected control tabs separately. Switching Chrome tabs does not reroute jobs.
+5. Reconnect the existing MCP integration using its current configuration. The
+   tool surface now contains 24 tools. Do not start a second broker on its port.
+
+New tools:
+- `page_tabs_list`: enabled tabs and actual readiness only.
+- `page_target_select`: select an enabled target without activating Chrome.
+- `page_action_status`: read a durable `page_act` receipt by its original
+  `actionId`, including an unknown outcome after timeout or worker restart.
+- `page_key_press`: normalised native key/code/modifiers with optional hold time.
+- `page_input_sequence_start/status/cancel`: local, bounded input jobs with
+  timing metadata, replay refusal, and cleanup.
+
+`page_session_status` accepts an optional `tabId`. Grant, agent readiness,
+debugger attachment, suspension, selected target, and input-busy state are
+separate facts. Status receipts do not claim that a website task succeeded.
+
+### Timed gestures and melodies
+
+Observe the current page and focus the intended surface/editor first. Confirm
+its keyboard mapping; mappings below are illustrative, not a Musicca guarantee.
+Submit ordered key or pointer events once, instead of making a model/tool round
+trip per note. For example, this produces two held keyboard presses:
+
+```json
+{
+  "sequenceId": "choose-a-new-unique-id",
+  "events": [
+    { "type": "keyDown", "atMs": 0, "key": "q" },
+    { "type": "keyUp", "atMs": 120, "key": "q" },
+    { "type": "keyDown", "atMs": 300, "key": "q" },
+    { "type": "keyUp", "atMs": 420, "key": "q" }
+  ]
+}
+```
+
+Use an explicit `tabId` when working across tabs. `atMs` is an absolute offset
+from local execution start; equal offsets support ordered chords. Pointer
+coordinates are viewport CSS pixels, not scaled image coordinates. Down/up
+events must balance. Limits: 128 events, 30 seconds/job, 10-second holds, one
+running job/tab, and two pending jobs/tab. There are eight running-tab slots,
+16 total pending slots, 256 sequence claims, and 1,024 semantic-action claims
+per browser session; capacity exhaustion is explicit, not silent eviction.
+
+Read `page_input_sequence_status` with the original `sequenceId` for completion,
+dispatch-onset timing, and settled cleanup. After an ambiguous submission, read
+status rather than starting a replacement ID. Cancel stops future input and
+initiates independent release; it cannot undo events already dispatched.
+Navigation, access revocation, and bridge disconnection stop jobs. Worker
+restart never reconstructs or automatically resumes input. Existing single
+mutations are refused while a sequence is queued/running on their tab.
+
+For legacy `page_act`, use a unique `actionId`. Identical retries return the
+existing receipt; conflicting arguments/context are refused. After timeout,
+read `page_action_status`, including after access was revoked. A posted logical
+mutation can have an unknown outcome even when the response never arrived.
+
+Local typecheck/build, MCP schema discovery, and synthetic integration smokes
+passed during implementation. The synthetic 14-note/28-event run had 2.14 ms
+p95 local dispatch-onset lateness; this is not a Chrome event/audio benchmark.
+Live Chrome/Musicca, platform-specific editor shortcuts, background timing, and
+cross-site acceptance remain to be verified after reloading the runtime. No
+automated fixture files or `npm test` were used for this upgrade.
+
+### Native-input reliability repair (2026-10-04)
+
+The follow-up repair addresses confirmed local defects, not a proven diagnosis
+of every X failure:
+- Ordinary CDP commands no longer use a rigid 1.5-second acknowledgment cutoff:
+  they have a 10-second command cap within the request's absolute budget. Timed
+  sequences still obey their shorter caller deadlines.
+- Outstanding physical commands remain quarantined after a timeout. Cleanup and
+  later input cannot overtake an unresolved key/button/text/wheel dispatch; no
+  uncertain action is automatically repeated.
+- Controller-owned detaches are distinguished from external takeover events.
+  `page_session_status` exposes `lastDebuggerDetach`, `nativeInput`, and runtime
+  `agentVersion`. External detach still revokes access; explicitly enable the
+  tab before continuing. Authorized move/wheel paths can attach after a completed
+  navigation; they refuse input during navigation.
+- Semantic reads handle child overrides of ancestor pointer-events/visibility.
+  Read-only/noneditable targets no longer advertise fill. Directional semantic
+  scrolling uses a reference's nearest suitable scroll container.
+- Visual clicks revalidate the original target after hover. Unknown receipts
+  retain bounded failure metadata and remain readable after access revocation.
+- Tool guidance distinguishes dispatch from website success and explains image
+  versus viewport coordinates, native fill, and bounded scrolling.
+
+Reload `dist/extension`, refresh target pages, and reconnect MCP to load both
+the V3 page agent and updated tool instructions. Local synthetic checks passed
+for these paths, including a 14-note sequence regression. Live X clicking,
+rich-editor text entry, and infinite-feed behavior still need verification.

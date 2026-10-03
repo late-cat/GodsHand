@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>GodsHand tab access</title>
+    <style>
+      :root { color-scheme: light dark; font-family: system-ui, sans-serif; font-size: 13px; }
+      body { box-sizing: border-box; width: 380px; margin: 0; padding: 16px; }
+      header, .controls, .tab-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+      h1 { margin: 0; font-size: 20px; }
+      h2 { margin: 0 0 8px; font-size: 14px; }
+      p { margin: 6px 0; overflow-wrap: anywhere; }
+      section { margin-top: 14px; padding: 12px; border: 1px solid #8886; border-radius: 8px; }
+      .title { font-weight: 600; }
+      .detail, .help { opacity: 0.75; font-size: 12px; }
+      .access { font-weight: 600; }
+      .access[data-enabled="true"] { color: #166534; }
+      @media (prefers-color-scheme: dark) { .access[data-enabled="true"] { color: #86efac; } }
+      .controls { justify-content: flex-start; margin-top: 10px; }
+      button { padding: 6px 10px; font: inherit; border: 1px solid #8888; border-radius: 5px; cursor: pointer; }
+      button:disabled { opacity: 0.5; cursor: default; }
+      button:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
+      ul { list-style: none; margin: 0; padding: 0; }
+      li + li { margin-top: 12px; padding-top: 12px; border-top: 1px solid #8884; }
+      .tab-heading .title { min-width: 0; overflow-wrap: anywhere; }
+      .tab-heading button { flex-shrink: 0; }
+      #status { min-height: 2.5em; margin-top: 12px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>GodsHand</h1>
+        <button id="refresh" type="button">Refresh</button>
+      </header>
+      <section aria-labelledby="active-heading">
+        <h2 id="active-heading">Browser-active tab</h2>
+        <p id="active-title" class="title">Loading…</p>
+        <p id="active-detail" class="detail"></p>
+        <p id="active-access" class="access">Checking access…</p>
+        <p id="active-reason" class="help"></p>
+        <div class="controls">
+          <button id="enable" type="button" disabled>Enable current tab</button>
+          <button id="disable" type="button" disabled>Disable current tab</button>
+        </div>
+      </section>
+      <section aria-labelledby="selected-heading">
+        <h2 id="selected-heading">Selected control tab</h2>
+        <p id="selected-title" class="title">Loading…</p>
+        <p id="selected-detail" class="detail"></p>
+        <p class="help">Requests without a tab ID use this target. Switching browser tabs keeps this selection.</p>
+      </section>
+      <section aria-labelledby="granted-heading">
+        <h2 id="granted-heading">Tabs with access</h2>
+        <p id="granted-empty" class="help">Loading…</p>
+        <ul id="granted-tabs"></ul>
+      </section>
+      <p id="status" role="status" aria-live="polite"></p>
+    </main>
+    <script type="module" src="./session.js"></script>
+  </body>
+</html>

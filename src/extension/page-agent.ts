@@ -1,4 +1,5 @@
-import { SemanticCollector, SemanticResolutionError } from "../observation/semantic.js";
+import { isEditableElement, SemanticCollector, SemanticResolutionError } from "../observation/semantic.js";
+import { OperationDeadline } from "../deadline.js";
 import { VisualPageProbe } from "../visual/page.js";
 import { PageNativeTools } from "../page-native/adapter.js";
 import type { VisualProbe, Point } from "../phase5/types.js";
@@ -21,7 +22,7 @@ import type {
   AgentWaitPayload,
 } from "./agent-protocol.js";
 
-const GLOBAL_KEY = "__godsHandPageAgentV1";
+const GLOBAL_KEY = "__godsHandPageAgentV3";
 
 interface NativePoint {
   x: number;
@@ -191,7 +192,14 @@ function dispatchInputEvents(element: Element, inputType = "insertText"): void {
   element.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
 }
 
+function assertFillable(element: Element): void {
+  if (!(element instanceof HTMLSelectElement) && !isEditableElement(element)) {
+    throw new AgentInputError("NOT_EDITABLE", "target is not an editable control");
+  }
+}
+
 function setEditableValue(element: Element, value: string): void {
+  assertFillable(element);
   if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
     const prototype = element instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
     const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
@@ -212,7 +220,9 @@ function setEditableValue(element: Element, value: string): void {
     range.selectNodeContents(element);
     selection?.removeAllRanges();
     selection?.addRange(range);
-    document.execCommand("insertText", false, value);
+    if (!document.execCommand("insertText", false, value)) {
+      throw new AgentInputError("EDIT_FAILED", "editable control did not accept text insertion");
+    }
     dispatchInputEvents(element);
     return;
   }
@@ -225,6 +235,24 @@ function logicalPress(element: Element, key: string): void {
     element.dispatchEvent(new KeyboardEvent("keypress", { key, bubbles: true, composed: true }));
   }
   element.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true, composed: true }));
+}
+
+function scrollContainerFor(element: Element | null, horizontal: boolean): Element | null {
+  let current = element;
+  while (current) {
+    if (current === document.scrollingElement) return current;
+    const style = getComputedStyle(current);
+    const overflow = horizontal ? style.overflowX : style.overflowY;
+    const hasRange = horizontal ? current.scrollWidth > current.clientWidth : current.scrollHeight > current.clientHeight;
+    if (hasRange && ["auto", "scroll", "overlay"].includes(overflow)) return current;
+    if (current.parentElement) {
+      current = current.parentElement;
+    } else {
+      const root = current.getRootNode();
+      current = root instanceof ShadowRoot ? root.host : null;
+    }
+  }
+  return document.scrollingElement;
 }
 
 function toAgentError(error: unknown): AgentErrorResponse["error"] {
@@ -276,6 +304,7 @@ class PageAgentRuntime {
         url: location.href,
         title: document.title.slice(0, 200),
         readyAt: new Date().toISOString(),
+        agentVersion: 3,
       });
     } catch {
       this.port = null;
@@ -287,7 +316,8 @@ class PageAgentRuntime {
     if (message.type !== "request" || typeof message.id !== "string" || typeof message.method !== "string") return;
     const request = message as unknown as AgentRequest;
     try {
-      const payload = await this.dispatch(request);
+      const deadline = request.deadlineAt === undefined ? undefined : new OperationDeadline(request.deadlineAt);
+      const payload = deadline ? await deadline.run(`agent.${request.method}`, () => this.dispatch(request, deadline)) : await this.dispatch(request);
       this.send(port, {
         type: "response",
         id: request.id,
@@ -295,7 +325,15 @@ class PageAgentRuntime {
         payload: asRecord(payload),
       });
     } catch (error) {
-      this.send(port, { type: "response", id: request.id, ok: false, error: toAgentError(error) });
+      const details = toAgentError(error);
+      const stage = error instanceof Error && "stage" in error ? error.stage : undefined;
+      const preInputFailure = ["STALE_SNAPSHOT", "REF_NOT_FOUND", "NOT_ACTIONABLE", "INVALID_ACTION", "INVALID_SCROLL", "NOT_EDITABLE", "OPTION_NOT_FOUND"].includes(details.code);
+      const inputMayHaveBeenDispatched = (request.method === "act_logical" || request.method === "scroll") && !preInputFailure;
+      this.send(port, { type: "response", id: request.id, ok: false, error: {
+        ...details,
+        ...(typeof stage === "string" && /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(stage) ? { stage } : {}),
+        ...(["act_logical", "scroll"].includes(request.method) ? { inputMayHaveBeenDispatched } : {}),
+      } });
     }
   }
 
@@ -307,7 +345,8 @@ class PageAgentRuntime {
     }
   }
 
-  private async dispatch(request: AgentRequest): Promise<Record<string, unknown>> {
+  private async dispatch(request: AgentRequest, deadline?: OperationDeadline): Promise<Record<string, unknown>> {
+    deadline?.throwIfExpired(`agent.${request.method}`);
     switch (request.method) {
       case "visual_probe":
         this.visualProbe ??= new VisualPageProbe();
@@ -342,11 +381,11 @@ class PageAgentRuntime {
       case "act_prepare":
         return this.prepareAction(request.payload);
       case "act_logical":
-        return this.executeLogicalAction(request.payload);
+        return this.executeLogicalAction(request.payload, deadline);
       case "act_verify":
-        return this.verifyAction(request.payload);
+        return this.verifyAction(request.payload, deadline);
       case "wait":
-        return this.wait(request.payload);
+        return this.wait(request.payload, deadline);
       default:
         throw new AgentInputError("UNKNOWN_METHOD", "page agent method is unsupported");
     }
@@ -358,18 +397,27 @@ class PageAgentRuntime {
     const ref = safeString(request.ref, 128);
     const snapshotId = safeString(request.snapshotId, 128);
     const revision = safeInteger(request.revision, 0, Number.MAX_SAFE_INTEGER);
-    if (ref) {
-      const resolved = this.collector.resolve(ref, snapshotId, revision);
-      resolved.element.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
+    const direction = request.direction;
+    if (direction !== undefined && !["up", "down", "left", "right"].includes(direction)) {
+      throw new AgentInputError("INVALID_SCROLL", "scroll direction is unsupported");
+    }
+    const element = ref ? this.collector.resolve(ref, snapshotId, revision).element : null;
+    if (element && !direction) {
+      element.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
     } else {
-      const direction = request.direction;
       const amount = safeInteger(request.amount, 1, 10_000) ?? 600;
       if (!direction) throw new AgentInputError("INVALID_SCROLL", "direction or ref is required");
-      window.scrollBy({
+      // A reference plus direction targets its nearest scrolling container;
+      // ref-only retains the existing bring-into-view behavior. Without a ref,
+      // honor a focused control's container before falling back to the document.
+      const container = scrollContainerFor(element ?? document.activeElement, direction === "left" || direction === "right");
+      const offset: ScrollToOptions = {
         top: direction === "down" ? amount : direction === "up" ? -amount : 0,
         left: direction === "right" ? amount : direction === "left" ? -amount : 0,
         behavior: "auto",
-      });
+      };
+      if (container && container !== document.scrollingElement) container.scrollBy(offset);
+      else window.scrollBy(offset);
     }
     await settleDom();
     this.collector.markDirty();
@@ -381,6 +429,10 @@ class PageAgentRuntime {
     const request = parseAction(payload);
     const resolved = this.collector.resolve(request.ref, request.snapshotId, request.revision);
     const beforeRevision = resolved.snapshot.revision;
+    if (request.kind === "fill") {
+      if (request.value === undefined) throw new AgentInputError("INVALID_ACTION", "fill requires value");
+      assertFillable(resolved.element);
+    }
 
     if ((request.kind !== "click" && request.kind !== "fill" && request.kind !== "press") || request.inputMode === "logical") {
       return { action: { status: "prepared", actionId: request.actionId, kind: request.kind, ref: request.ref, execution: "logical", beforeRevision, afterRevision: beforeRevision } satisfies ActionResult };
@@ -421,13 +473,15 @@ class PageAgentRuntime {
     };
   }
 
-  private async executeLogicalAction(payload: unknown): Promise<Record<string, unknown>> {
+  private async executeLogicalAction(payload: unknown, deadline?: OperationDeadline): Promise<Record<string, unknown>> {
     const request = parseAction(payload);
     const resolved = this.collector.resolve(request.ref, request.snapshotId, request.revision);
     const beforeRevision = resolved.snapshot.revision;
     const element = resolved.element as HTMLElement;
+    if (request.kind === "fill") assertFillable(element);
     element.focus({ preventScroll: true });
 
+    deadline?.throwIfExpired("agent.act_logical.input");
     switch (request.kind) {
       case "click":
         element.click();
@@ -459,7 +513,7 @@ class PageAgentRuntime {
     this.collector.markDirty();
     const snapshot = this.collector.observe({ includeOffscreen: false, limit: 300 });
     if (request.expected) {
-      const verified = await this.waitForCondition(request.expected, 10_000);
+      const verified = await this.waitForCondition(request.expected, 10_000, deadline);
       if (!verified) throw new AgentInputError("POSTCONDITION_FAILED", "action postcondition was not observed");
     }
     return {
@@ -476,13 +530,13 @@ class PageAgentRuntime {
     };
   }
 
-  private async verifyAction(payload: unknown): Promise<Record<string, unknown>> {
+  private async verifyAction(payload: unknown, deadline?: OperationDeadline): Promise<Record<string, unknown>> {
     if (!isRecord(payload)) throw new AgentInputError("INVALID_ACTION", "verification payload must be an object");
     const actionId = safeString(payload.actionId, 128) ?? "unknown";
     const kind = safeString(payload.kind, 32) as ActionRequest["kind"] | undefined;
     const ref = safeString(payload.ref, 128) ?? "unknown";
     const expected = payload.expected === undefined ? undefined : parseCondition(payload.expected);
-    if (expected && !(await this.waitForCondition(expected, 10_000))) {
+    if (expected && !(await this.waitForCondition(expected, 10_000, deadline))) {
       throw new AgentInputError("POSTCONDITION_FAILED", "action postcondition was not observed");
     }
     const snapshot = this.collector.observe({ includeOffscreen: false, limit: 300 });
@@ -500,18 +554,19 @@ class PageAgentRuntime {
     };
   }
 
-  private async wait(payload: unknown): Promise<Record<string, unknown>> {
+  private async wait(payload: unknown, deadline?: OperationDeadline): Promise<Record<string, unknown>> {
     if (!isRecord(payload)) throw new AgentInputError("INVALID_WAIT", "wait payload must be an object");
     const condition = parseCondition(payload.condition);
     const timeoutMs = safeInteger(payload.timeoutMs, 50, 30_000) ?? 10_000;
-    const satisfied = await this.waitForCondition(condition, timeoutMs);
+    const satisfied = await this.waitForCondition(condition, timeoutMs, deadline);
     const snapshot = this.collector.observe({ includeOffscreen: false, limit: 300 });
     return { condition, satisfied, snapshot };
   }
 
-  private async waitForCondition(condition: WaitCondition, timeoutMs: number): Promise<boolean> {
+  private async waitForCondition(condition: WaitCondition, timeoutMs: number, deadline?: OperationDeadline): Promise<boolean> {
     const started = Date.now();
     while (Date.now() - started <= timeoutMs) {
+      deadline?.throwIfExpired("agent.wait");
       if (this.conditionSatisfied(condition)) return true;
       await sleep(50);
     }

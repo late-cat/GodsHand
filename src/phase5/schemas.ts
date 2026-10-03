@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { sequenceStartSchema, sequenceStatusSchema, sequenceCancelSchema, keyPressSchema } from "../input/events.js";
 
 const tabId = z.number().int().positive().max(2_147_483_647).optional();
 const frameId = z.number().int().nonnegative().max(2_147_483_647).optional();
@@ -11,6 +12,13 @@ export const rectSchema = z.object({
 }).strict();
 
 export const phase5Schemas = {
+  tabs_list: z.object({}).strict(),
+  target_select: z.object({ tabId: z.number().int().positive().max(2_147_483_647) }).strict(),
+  action_status: z.object({ actionId: id, tabId }).strict(),
+  input_sequence_start: sequenceStartSchema,
+  input_sequence_status: sequenceStatusSchema,
+  input_sequence_cancel: sequenceCancelSchema,
+  input_key_press: keyPressSchema,
   visual_regions: z.object({ tabId }).strict(),
   visual_capture: z.object({
     tabId,

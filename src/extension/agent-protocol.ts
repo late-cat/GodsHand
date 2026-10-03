@@ -16,6 +16,7 @@ export interface AgentRequest {
   id: string;
   method: AgentMethod;
   payload: unknown;
+  deadlineAt?: number;
 }
 
 export interface AgentSuccessResponse {
@@ -29,7 +30,7 @@ export interface AgentErrorResponse {
   type: "response";
   id: string;
   ok: false;
-  error: { code: string; message: string };
+  error: { code: string; message: string; stage?: string; inputMayHaveBeenDispatched?: boolean };
 }
 
 export type AgentResponse = AgentSuccessResponse | AgentErrorResponse;
@@ -39,6 +40,7 @@ export interface AgentReadyMessage {
   url: string;
   title: string;
   readyAt: string;
+  agentVersion?: number;
 }
 
 export interface AgentObservePayload extends ObserveOptions {

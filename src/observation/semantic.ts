@@ -61,6 +61,21 @@ function getText(element: Element): string {
   return redactText(element.textContent ?? "", 320);
 }
 
+function isContentEditable(element: Element): boolean {
+  return element instanceof HTMLElement && element.isContentEditable;
+}
+
+export function isEditableElement(element: Element): boolean {
+  if (isDisabled(element)) return false;
+  if (element instanceof HTMLInputElement) {
+    return !element.readOnly && ![
+      "button", "submit", "reset", "checkbox", "radio", "file", "hidden", "image", "range", "color",
+    ].includes(element.type);
+  }
+  if (element instanceof HTMLTextAreaElement) return !element.readOnly;
+  return isContentEditable(element);
+}
+
 function getRole(element: Element): string {
   const explicitRole = normalize(element.getAttribute("role"));
   if (explicitRole) {
@@ -82,7 +97,7 @@ function getRole(element: Element): string {
     if (type === "submit" || type === "button" || type === "reset") return "button";
     return "textbox";
   }
-  if (element.hasAttribute("contenteditable")) return "textbox";
+  if (element.hasAttribute("contenteditable") && isContentEditable(element)) return "textbox";
   if (element.hasAttribute("tabindex")) return "generic";
   return "generic";
 }
@@ -133,6 +148,11 @@ function isDisabled(element: Element): boolean {
 }
 
 function hasHiddenAncestor(element: Element): boolean {
+  // Visibility and pointer-events are inherited but can be overridden by a
+  // descendant. Only the target's computed visibility determines its painting;
+  // pointer eligibility is checked separately when resolving an action target.
+  const targetStyle = getComputedStyle(element);
+  if (targetStyle.visibility === "hidden" || targetStyle.visibility === "collapse") return true;
   let current: Element | null = element;
   while (current) {
     if (
@@ -143,7 +163,7 @@ function hasHiddenAncestor(element: Element): boolean {
       return true;
     }
     const style = getComputedStyle(current);
-    if (style.display === "none" || style.visibility === "hidden" || style.pointerEvents === "none") {
+    if (style.display === "none") {
       return true;
     }
     if (current.parentElement) {
@@ -166,7 +186,7 @@ function isInteractive(element: Element): boolean {
   return (
     ["a", "button", "input", "textarea", "select", "option", "summary"].includes(tagName) ||
     role !== "generic" ||
-    element.hasAttribute("contenteditable") ||
+    (element.hasAttribute("contenteditable") && isContentEditable(element)) ||
     (element.hasAttribute("tabindex") && element.getAttribute("tabindex") !== "-1")
   );
 }
@@ -180,14 +200,13 @@ function getActions(element: Element, role: string): SemanticAction[] {
   ) {
     actions.push("click");
   }
+  if (isEditableElement(element) || tagName === "select") actions.push("fill");
   if (
     ["input", "textarea", "select"].includes(tagName) ||
-    element.hasAttribute("contenteditable") ||
+    isContentEditable(element) ||
     role === "textbox" ||
     role === "combobox"
-  ) {
-    actions.push("fill", "press");
-  }
+  ) actions.push("press");
   if (tagName === "select" || role === "combobox") actions.push("select");
   if (element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth) actions.push("scroll");
   return [...new Set(actions)];
@@ -420,7 +439,7 @@ export class SemanticCollector {
       visible: isElementInViewport(element, rect),
       enabled: !isDisabled(element),
       focused: document.activeElement === element,
-      editable: element.hasAttribute("contenteditable") || ["input", "textarea"].includes(element.tagName.toLowerCase()),
+      editable: isEditableElement(element),
       sensitive,
     };
     if (element.hasAttribute("aria-checked")) state.checked = element.getAttribute("aria-checked") === "true";
@@ -461,6 +480,8 @@ export class SemanticCollector {
 
   private isActionable(element: Element): boolean {
     const rect = element.getBoundingClientRect();
-    return !hasHiddenAncestor(element) && !isDisabled(element) && rect.width > 0 && rect.height > 0;
+    return !hasHiddenAncestor(element) &&
+      getComputedStyle(element).pointerEvents !== "none" &&
+      !isDisabled(element) && rect.width > 0 && rect.height > 0;
   }
 }

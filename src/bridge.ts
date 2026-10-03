@@ -26,6 +26,7 @@ import {
 } from "./security.js";
 import { WebSocketServer, WebSocket, type RawData } from "ws";
 import { BRIDGE_REQUEST_TIMEOUTS, type BridgeRequestTimeoutMethod } from "./timeouts.js";
+import { OperationDeadline, OperationDeadlineError } from "./deadline.js";
 
 const DEFAULT_HELLO_TIMEOUT_MS = 5_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = BRIDGE_REQUEST_TIMEOUTS.wait;
@@ -39,6 +40,8 @@ const MAX_CONNECTIONS = 128;
 const MAX_INFLIGHT_REQUESTS = 128;
 const MAX_BUFFERED_OUTPUT_BYTES = 4 * 1024 * 1024;
 const SOCKET_CLOSE_GRACE_MS = 100;
+const MAX_EXPIRED_REQUESTS_PER_CONNECTION = 256;
+const EXPIRED_REQUEST_RETENTION_MS = 60_000;
 
 const STDERR_LOGGER: Pick<Console, "info" | "warn"> = {
   info: (...args: unknown[]) => console.error(...args),
@@ -74,15 +77,23 @@ export interface ExtensionPingResult {
   clientTime?: string;
   nonce?: string;
   errorCode?: string;
+  errorStage?: string;
 }
 
 interface PendingRequest {
   socket: WebSocket;
   method: BridgeRequest["method"];
   nonce: string | null;
+  deadlineAt: number;
   resolve: (payload: Record<string, unknown>) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
+}
+
+interface ExpiredRequest {
+  method: BridgeRequest["method"];
+  nonce: string | null;
+  discardAt: number;
 }
 
 interface ClientConnection {
@@ -93,15 +104,20 @@ interface ClientConnection {
   sessionId: string | null;
   helloTimer: NodeJS.Timeout;
   closeTimer: NodeJS.Timeout | null;
+  expiredRequests: Map<string, ExpiredRequest>;
 }
 
 export class BridgeRequestError extends Error {
   public readonly code: string;
+  public readonly stage: string | undefined;
+  public readonly inputMayHaveBeenDispatched: boolean | undefined;
 
-  public constructor(code: string, message: string) {
+  public constructor(code: string, message: string, stage?: string, inputMayHaveBeenDispatched?: boolean) {
     super(message);
     this.name = "BridgeRequestError";
     this.code = code;
+    this.stage = stage;
+    this.inputMayHaveBeenDispatched = inputMayHaveBeenDispatched;
   }
 }
 
@@ -316,6 +332,7 @@ export class BridgeServer {
 
     const connections = [...this.connections.values()];
     for (const connection of connections) {
+      connection.expiredRequests.clear();
       clearTimeout(connection.helloTimer);
       if (connection.closeTimer) {
         clearTimeout(connection.closeTimer);
@@ -423,6 +440,7 @@ export class BridgeServer {
         return {
           connected: false,
           errorCode: isSafePingErrorCode(error.code) ? error.code : "BRIDGE_REQUEST_FAILED",
+          ...(error.stage === undefined ? {} : { errorStage: error.stage }),
         };
       }
       return { connected: false, errorCode: "BRIDGE_REQUEST_FAILED" };
@@ -561,6 +579,7 @@ export class BridgeServer {
         }
       }, this.helloTimeoutMs),
       closeTimer: null,
+      expiredRequests: new Map(),
     };
     this.connections.set(socket, connection);
 
@@ -574,7 +593,7 @@ export class BridgeServer {
   }
 
   private async handleMessage(connection: ClientConnection, data: RawData, isBinary: boolean): Promise<void> {
-    if (this.stopping || connection.socket.readyState === WebSocket.CLOSED) {
+    if (this.stopping || connection.socket.readyState !== WebSocket.OPEN || !this.connections.has(connection.socket)) {
       return;
     }
     if (isBinary) {
@@ -658,7 +677,19 @@ export class BridgeServer {
 
   private handleResponse(connection: ClientConnection, response: BridgeResponse): void {
     const pending = this.pending.get(response.id);
-    if (!pending || pending.socket !== connection.socket) {
+    if (!pending) {
+      this.pruneExpiredRequests(connection);
+      const expired = connection.expiredRequests.get(response.id);
+      if (expired && this.responseMatches(response, expired)) {
+        // Keep the tombstone until its bounded retention ends. Even duplicate
+        // late replies must not disrupt unrelated requests on the live socket.
+        return;
+      }
+      this.rejectPendingForSocket(connection.socket, "RESPONSE_MISMATCH", "bridge response did not match a pending request");
+      this.closeConnection(connection, 1008, "invalid bridge response");
+      return;
+    }
+    if (pending.socket !== connection.socket) {
       this.rejectPendingForSocket(connection.socket, "RESPONSE_MISMATCH", "bridge response did not match a pending request");
       this.closeConnection(connection, 1008, "invalid bridge response");
       return;
@@ -667,24 +698,59 @@ export class BridgeServer {
     this.pending.delete(response.id);
     clearTimeout(pending.timer);
 
-    if (response.method !== pending.method) {
-      pending.reject(new BridgeRequestError("RESPONSE_MISMATCH", "bridge response method does not match request"));
+    if (!this.responseMatches(response, pending)) {
+      pending.reject(new BridgeRequestError("RESPONSE_MISMATCH", "bridge response did not match request"));
       this.closeConnection(connection, 1008, "invalid bridge response");
+      return;
+    }
+    // A response can arrive after the deadline but before the timer's callback
+    // runs (for example after a busy event loop). Treat it as known late too.
+    if (Date.now() >= pending.deadlineAt) {
+      this.rememberExpiredRequest(connection, response.id, pending);
+      pending.reject(new BridgeRequestError("BRIDGE_TIMEOUT", "extension did not answer in time", "bridge_response"));
       return;
     }
     if (!response.ok) {
-      pending.reject(new BridgeRequestError(response.error.code, response.error.message));
-      return;
-    }
-    if (
-      pending.method === "ping" &&
-      (response.payload.nonce !== pending.nonce || !isIsoTimestamp(response.payload.clientTime))
-    ) {
-      pending.reject(new BridgeRequestError("RESPONSE_MISMATCH", "bridge ping response did not match request"));
-      this.closeConnection(connection, 1008, "invalid bridge response");
+      pending.reject(new BridgeRequestError(response.error.code, response.error.message, response.error.stage, response.error.inputMayHaveBeenDispatched));
       return;
     }
     pending.resolve(response.payload);
+  }
+
+  private responseMatches(
+    response: BridgeResponse,
+    request: Pick<PendingRequest, "method" | "nonce">,
+  ): boolean {
+    if (response.method !== request.method) return false;
+    return !response.ok || request.method !== "ping" ||
+      (response.payload.nonce === request.nonce && isIsoTimestamp(response.payload.clientTime));
+  }
+
+  private pruneExpiredRequests(connection: ClientConnection): void {
+    const now = Date.now();
+    for (const [id, expired] of connection.expiredRequests) {
+      if (expired.discardAt <= now) connection.expiredRequests.delete(id);
+    }
+  }
+
+  private rememberExpiredRequest(
+    connection: ClientConnection,
+    id: string,
+    request: Pick<PendingRequest, "method" | "nonce">,
+  ): void {
+    if (this.stopping || !this.connections.has(connection.socket)) return;
+    this.pruneExpiredRequests(connection);
+    while (connection.expiredRequests.size >= MAX_EXPIRED_REQUESTS_PER_CONNECTION) {
+      const oldestId = connection.expiredRequests.keys().next().value;
+      if (oldestId === undefined) break;
+      connection.expiredRequests.delete(oldestId);
+    }
+    // Only correlation metadata is retained, never browser payloads/results.
+    connection.expiredRequests.set(id, {
+      method: request.method,
+      nonce: request.nonce,
+      discardAt: Date.now() + EXPIRED_REQUEST_RETENTION_MS,
+    });
   }
 
   private rejectPendingForSocket(socket: WebSocket, code: string, message: string): void {
@@ -699,6 +765,8 @@ export class BridgeServer {
 
   private handleClose(connection: ClientConnection): void {
     clearTimeout(connection.helloTimer);
+    connection.expiredRequests.clear();
+    connection.authenticated = false;
     if (connection.closeTimer) {
       clearTimeout(connection.closeTimer);
       connection.closeTimer = null;
@@ -833,27 +901,48 @@ export class BridgeServer {
       return Promise.reject(new BridgeRequestError("BRIDGE_BUSY", "bridge request capacity reached"));
     }
 
+    let deadline: OperationDeadline;
+    let remainingMs: number;
+    try {
+      const outerDeadline = OperationDeadline.after(timeoutMs);
+      deadline = request.deadlineAt === undefined
+        ? outerDeadline
+        : new OperationDeadline(Math.min(new OperationDeadline(request.deadlineAt).deadlineAt, outerDeadline.deadlineAt));
+      remainingMs = deadline.remainingMs("bridge_response");
+    } catch (error) {
+      if (error instanceof OperationDeadlineError) {
+        return Promise.reject(new BridgeRequestError(
+          error.code === "OPERATION_TIMEOUT" ? "BRIDGE_TIMEOUT" : error.code,
+          error.code === "OPERATION_TIMEOUT" ? "extension request deadline has expired" : error.message,
+          error.stage,
+        ));
+      }
+      return Promise.reject(new BridgeRequestError("BRIDGE_REQUEST_FAILED", "unable to budget bridge request"));
+    }
+
     const nonce = request.method === "ping" ? request.payload.nonce : null;
     return new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
         const current = this.pending.get(request.id);
-        if (!current) {
+        if (!current || current.socket !== connection.socket) {
           return;
         }
         this.pending.delete(request.id);
-        current.reject(new BridgeRequestError("BRIDGE_TIMEOUT", "extension did not answer in time"));
-      }, timeoutMs);
+        this.rememberExpiredRequest(connection, request.id, current);
+        current.reject(new BridgeRequestError("BRIDGE_TIMEOUT", "extension did not answer in time", "bridge_response"));
+      }, remainingMs);
       const pending: PendingRequest = {
         socket: connection.socket,
         method: request.method,
         nonce,
+        deadlineAt: deadline.deadlineAt,
         resolve,
         reject,
         timer,
       };
       this.pending.set(request.id, pending);
       try {
-        this.send(connection.socket, request);
+        this.send(connection.socket, { ...request, deadlineAt: deadline.deadlineAt } as BridgeRequest);
       } catch (error) {
         clearTimeout(timer);
         this.pending.delete(request.id);

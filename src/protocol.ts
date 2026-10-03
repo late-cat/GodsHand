@@ -48,6 +48,7 @@ export type BridgeRequest<M extends BridgeMethod = BridgeMethod> = M extends Bri
       id: string;
       method: M;
       payload: BridgePayloadByMethod[M];
+      deadlineAt?: number;
     }
   : never;
 
@@ -67,6 +68,8 @@ export interface BridgeErrorResponse {
   error: {
     code: string;
     message: string;
+    stage?: string;
+    inputMayHaveBeenDispatched?: boolean;
   };
 }
 
@@ -111,6 +114,23 @@ function readOptionalInteger(record: Record<string, unknown>, key: string, min: 
     throw new BridgeProtocolError("INVALID_FIELD", `${key} must be an integer between ${min} and ${max}`);
   }
   return value;
+}
+
+function readDeadlineAt(record: Record<string, unknown>): number | undefined {
+  if (!("deadlineAt" in record)) return undefined;
+  const value = record.deadlineAt;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+    throw new BridgeProtocolError("INVALID_FIELD", "deadlineAt must be a positive safe-integer timestamp");
+  }
+  return value;
+}
+
+function readErrorStage(record: Record<string, unknown>): string | undefined {
+  const stage = readOptionalString(record, "stage", 64);
+  if (stage !== undefined && !/^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(stage)) {
+    throw new BridgeProtocolError("INVALID_FIELD", "stage must be a short operation-stage identifier");
+  }
+  return stage;
 }
 
 function readOptionalBoolean(record: Record<string, unknown>, key: string): boolean | undefined {
@@ -323,11 +343,13 @@ function readPayload<M extends BridgeMethod>(method: M, value: unknown): BridgeP
 function readRequest(value: Record<string, unknown>): BridgeRequest {
   const id = readString(value, "id", 128);
   const method = readMethod(value.method);
+  const deadlineAt = readDeadlineAt(value);
   return {
     kind: "request",
     id,
     method,
     payload: readPayload(method, value.payload),
+    ...(deadlineAt === undefined ? {} : { deadlineAt }),
   } as BridgeRequest;
 }
 
@@ -339,6 +361,8 @@ function readResponse(value: Record<string, unknown>): BridgeResponse {
     return { kind: "response", id, method, ok: true, payload: value.payload };
   }
   if (value.ok === false && isRecord(value.error)) {
+    const stage = readErrorStage(value.error);
+    const inputMayHaveBeenDispatched = readOptionalBoolean(value.error, "inputMayHaveBeenDispatched");
     return {
       kind: "response",
       id,
@@ -347,6 +371,8 @@ function readResponse(value: Record<string, unknown>): BridgeResponse {
       error: {
         code: readString(value.error, "code", 64),
         message: readString(value.error, "message", 256),
+        ...(stage === undefined ? {} : { stage }),
+        ...(inputMayHaveBeenDispatched === undefined ? {} : { inputMayHaveBeenDispatched }),
       },
     };
   }
@@ -378,12 +404,18 @@ export function encodeBridgeMessage(message: BridgeMessage): string {
   return text;
 }
 
-export function createRequest<M extends BridgeMethod>(method: M, payload: BridgePayloadByMethod[M]): BridgeRequest<M> {
+export function createRequest<M extends BridgeMethod>(
+  method: M,
+  payload: BridgePayloadByMethod[M],
+  deadlineAt?: number,
+): BridgeRequest<M> {
+  const validatedDeadlineAt = deadlineAt === undefined ? undefined : readDeadlineAt({ deadlineAt });
   return {
     kind: "request",
     id: globalThis.crypto.randomUUID(),
     method,
     payload,
+    ...(validatedDeadlineAt === undefined ? {} : { deadlineAt: validatedDeadlineAt }),
   } as BridgeRequest<M>;
 }
 
@@ -398,6 +430,15 @@ export function createErrorResponse(
   request: Pick<BridgeRequest, "id" | "method">,
   code: string,
   message: string,
+  stage?: string,
+  inputMayHaveBeenDispatched?: boolean,
 ): BridgeErrorResponse {
-  return { kind: "response", id: request.id, method: request.method, ok: false, error: { code, message } };
+  const validatedStage = stage === undefined ? undefined : readErrorStage({ stage });
+  return {
+    kind: "response",
+    id: request.id,
+    method: request.method,
+    ok: false,
+    error: { code, message, ...(validatedStage === undefined ? {} : { stage: validatedStage }), ...(inputMayHaveBeenDispatched === undefined ? {} : { inputMayHaveBeenDispatched }) },
+  };
 }
