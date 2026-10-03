@@ -4,3 +4,12 @@ coverage/
 .env
 .DS_Store
 npm-debug.log*
+
+# Test files and documentation
+manual-testing.md
+run-mcp.sh
+Human_Capabilities_Implementation_Plan.md
+Implementation_Roadmap.md
+*.log
+*.zip
+logo.png
