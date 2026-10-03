@@ -1,11 +1,11 @@
 {
-  "name": "gods-hand",
+  "name": "godshand",
   "version": "0.1.0",
   "private": true,
   "description": "Local MCP browser bridge with semantic observation and verified browser execution",
   "type": "module",
   "bin": {
-    "gods-hand": "./dist/main.js"
+    "GodsHand": "./dist/main.js"
   },
   "engines": {
     "node": ">=20"

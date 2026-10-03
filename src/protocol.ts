@@ -20,7 +20,6 @@ export interface HelloPayload {
   protocolVersion: typeof BRIDGE_PROTOCOL_VERSION;
   clientType: "extension";
   clientId: string;
-  token: string;
   capabilities: string[];
 }
 
@@ -168,7 +167,6 @@ function readHelloPayload(value: unknown): HelloPayload {
     protocolVersion,
     clientType: "extension",
     clientId: readString(value, "clientId", 128),
-    token: readString(value, "token", 256),
     capabilities: [...capabilitiesValue],
   };
 }

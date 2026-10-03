@@ -30,22 +30,6 @@ export function isAllowedOrigin(origin: string | undefined, allowedOrigins: read
   return allowedOrigins.includes(origin);
 }
 
-export function tokensEqual(expected: string, received: string): boolean {
-  if (typeof expected !== "string" || typeof received !== "string") {
-    return false;
-  }
-  const expectedDigest = createHash("sha256").update(expected, "utf8").digest();
-  const receivedDigest = createHash("sha256").update(received, "utf8").digest();
-  return timingSafeEqual(expectedDigest, receivedDigest);
-}
-
-export function requirePairingToken(value: string | undefined): string {
-  if (typeof value !== "string" || value.length < 16 || value.length > 256) {
-    throw new Error("GODS_HAND_PAIRING_TOKEN must be 16–256 characters");
-  }
-  return value;
-}
-
 export function validateAllowedOrigins(value: readonly string[]): string[] {
   if (!Array.isArray(value) || value.length === 0) {
     throw new Error("At least one allowed Chrome extension Origin is required");

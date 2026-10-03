@@ -35,7 +35,6 @@ const AGENT_CONNECTION_TIMEOUT_MS = 10_000;
 
 interface ExtensionSettings {
   bridgeUrl: string;
-  pairingToken: string;
 }
 
 interface SessionState {
@@ -162,10 +161,9 @@ function isSafeBridgeUrl(value: string): boolean {
 }
 
 async function readSettings(): Promise<ExtensionSettings> {
-  const stored = await chrome.storage.local.get({ bridgeUrl: DEFAULT_BRIDGE_URL, pairingToken: "" });
+  const stored = await chrome.storage.local.get({ bridgeUrl: DEFAULT_BRIDGE_URL });
   return {
     bridgeUrl: typeof stored.bridgeUrl === "string" ? stored.bridgeUrl : DEFAULT_BRIDGE_URL,
-    pairingToken: typeof stored.pairingToken === "string" ? stored.pairingToken : "",
   };
 }
 
@@ -638,7 +636,7 @@ async function connectToBroker(): Promise<void> {
   connectInFlight = true;
   try {
     const settings = await readSettings();
-    if (settings.pairingToken.length === 0 || !isSafeBridgeUrl(settings.bridgeUrl)) return;
+    if (!isSafeBridgeUrl(settings.bridgeUrl)) return;
     const candidate = new WebSocket(settings.bridgeUrl);
     socket = candidate;
     authenticated = false;
@@ -648,7 +646,6 @@ async function connectToBroker(): Promise<void> {
         protocolVersion: 1,
         clientType: "extension",
         clientId: chrome.runtime.id,
-        token: settings.pairingToken,
         capabilities: ["phase1.ping", "phase2.observe", "phase3.act", "phase4.frames", "phase4.shadow-dom", "phase5.visual", "phase5.webmcp", "phase5.batch-read"],
       });
       handshakeRequestId = hello.id;
@@ -810,7 +807,7 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && ["visualCaptureEnabled", "visualClickEnabled", "pageNativeEnabled", "pairingToken", "bridgeUrl"].some((key) => key in changes)) {
+  if (area === "local" && ["visualCaptureEnabled", "visualClickEnabled", "pageNativeEnabled", "bridgeUrl"].some((key) => key in changes)) {
     phase5.revoke();
     if (sessionState.tabId !== null && changes.pageNativeEnabled?.newValue === false) closeAgentsForTab(sessionState.tabId);
   }

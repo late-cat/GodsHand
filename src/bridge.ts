@@ -22,8 +22,6 @@ import {
   chromeExtensionIdFromOrigin,
   isAllowedOrigin,
   LOOPBACK_HOST,
-  requirePairingToken,
-  tokensEqual,
   validateAllowedOrigins,
 } from "./security.js";
 import { WebSocketServer, WebSocket, type RawData } from "ws";
@@ -50,7 +48,6 @@ const STDERR_LOGGER: Pick<Console, "info" | "warn"> = {
 export interface BridgeServerOptions {
   host?: string;
   port: number;
-  pairingToken: string;
   allowedOrigins: readonly string[];
   helloTimeoutMs?: number;
   requestTimeoutMs?: number;
@@ -172,7 +169,6 @@ function writeJson(response: ServerResponse, statusCode: number, body: unknown):
 export class BridgeServer {
   private readonly host: typeof LOOPBACK_HOST;
   private readonly port: number;
-  private readonly pairingToken: string;
   private readonly allowedOrigins: readonly string[];
   private readonly helloTimeoutMs: number;
   private readonly requestTimeoutMs: number;
@@ -203,7 +199,6 @@ export class BridgeServer {
     }
     this.host = LOOPBACK_HOST;
     this.port = options.port;
-    this.pairingToken = requirePairingToken(options.pairingToken);
     this.allowedOrigins = validateAllowedOrigins(options.allowedOrigins);
     this.helloTimeoutMs = validateTimeout(options.helloTimeoutMs ?? DEFAULT_HELLO_TIMEOUT_MS, "helloTimeoutMs", MAX_TIMEOUT_MS);
     this.requestTimeoutMs = validateTimeout(options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS, "requestTimeoutMs", MAX_TIMEOUT_MS);
@@ -618,10 +613,6 @@ export class BridgeServer {
     if (!connection.authenticated) {
       if (request.method !== "hello") {
         this.sendErrorAndClose(connection, request, "AUTH_REQUIRED", "hello must be completed first");
-        return;
-      }
-      if (!tokensEqual(this.pairingToken, request.payload.token)) {
-        this.sendErrorAndClose(connection, request, "AUTH_FAILED", "pairing token rejected");
         return;
       }
       if (request.payload.clientId !== connection.originId) {
