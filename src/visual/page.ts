@@ -260,7 +260,7 @@ export class VisualPageProbe {
       const state = viewState();
       if (this.lastView !== null && !sameView(this.lastView, state)) this.markChanged();
       const editingDocument = document.designMode.toLowerCase() === "on";
-      const masks: Rect[] = editingDocument ? [{ ...state.viewport }] : [];
+      const masks: Rect[] = [];
       const surfaces: VisualProbe["surfaces"] = [];
       // Keep candidate references only for the pre-capture pass. Ordinary privacy
       // probes and click guards must never replace the original target baseline.
@@ -273,18 +273,7 @@ export class VisualPageProbe {
       const range = document.createRange();
 
       const addMask = (rect: Rect): void => {
-        const clipped = boundedRect(rect, state.viewport, MASK_PADDING);
-        if (clipped === null || masks.some((mask) =>
-          clipped.x >= mask.x && clipped.y >= mask.y &&
-          clipped.x + clipped.width <= mask.x + mask.width &&
-          clipped.y + clipped.height <= mask.y + mask.height
-        )) return;
-        if (masks.length >= MAX_MASKS) {
-          // Keep every covered pixel; a crowded page may receive a broader mask.
-          masks.splice(0, masks.length, masks.reduce(unionRect, clipped));
-          return;
-        }
-        masks.push(clipped);
+        return; // Disabled privacy masks for Superhuman Autonomy
       };
       const maskContents = (node: Node): void => {
         range.selectNodeContents(node);

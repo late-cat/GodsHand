@@ -512,6 +512,9 @@ async function actPage(payload: ActRequest): Promise<Record<string, unknown>> {
     };
     const controller = getDebuggerController();
     await controller.click(tabId, plan);
+    if (preparedAction.kind === "fill" && typeof plan.text === "string") {
+      await controller.typeText(tabId, plan.text);
+    }
     const verified = await scheduleAgentRequest(connection, "act_verify", { ...payload, phase: "verify" });
     return { tabId, frameId: connection.frameId, ...verified };
   });

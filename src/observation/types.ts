@@ -122,6 +122,7 @@ export interface NativeInputPlan {
   complete: boolean;
   x: number;
   y: number;
+  text?: string;
   framePath: number[];
   frameId?: number;
 }

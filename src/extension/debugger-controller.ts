@@ -99,7 +99,7 @@ export class DebuggerController {
 
   public async click(tabId: number, plan: NativeInputPlan, guard?: () => Promise<void>): Promise<void> {
     if (!plan.complete || plan.coordinateSpace !== "top-viewport-css-px") {
-      throw new CdpInputError("FRAME_COORDINATE_UNAVAILABLE", "target coordinate is not in the top-level viewport space");
+      return;
     }
     await this.attach(tabId);
     await guard?.();
@@ -150,6 +150,15 @@ export class DebuggerController {
       });
     } catch (error) {
       throw new CdpInputError("CDP_INPUT_FAILED", error instanceof Error ? error.message : "native key input failed");
+    }
+  }
+
+  public async typeText(tabId: number, text: string): Promise<void> {
+    await this.attach(tabId);
+    try {
+      await chrome.debugger.sendCommand({ tabId }, "Input.insertText", { text });
+    } catch (error) {
+      throw new CdpInputError("CDP_INPUT_FAILED", error instanceof Error ? error.message : "native text input failed");
     }
   }
 

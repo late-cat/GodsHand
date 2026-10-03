@@ -382,11 +382,14 @@ class PageAgentRuntime {
     const resolved = this.collector.resolve(request.ref, request.snapshotId, request.revision);
     const beforeRevision = resolved.snapshot.revision;
 
-    if (request.kind !== "click" || request.inputMode === "logical") {
+    if ((request.kind !== "click" && request.kind !== "fill") || request.inputMode === "logical") {
       return { action: { status: "prepared", actionId: request.actionId, kind: request.kind, ref: request.ref, execution: "logical", beforeRevision, afterRevision: beforeRevision } satisfies ActionResult };
     }
 
     resolved.element.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
+    if (resolved.element instanceof HTMLElement) {
+      resolved.element.focus({ preventScroll: true });
+    }
     await settleDom();
     const point = nativePointForElement(resolved.element);
     const hitTest = hitTestMatches(resolved.element, point.x, point.y);
@@ -407,6 +410,7 @@ class PageAgentRuntime {
           complete: point.complete,
           x: point.x,
           y: point.y,
+          ...(request.kind === "fill" && request.value !== undefined ? { text: request.value } : {}),
           framePath: point.framePath,
         },
         beforeRevision,

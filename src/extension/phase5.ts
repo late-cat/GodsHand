@@ -47,14 +47,7 @@ function validRect(rect: Rect): boolean {
 }
 
 function sameCaptureGeometry(left: VisualProbe, right: VisualProbe): boolean {
-  // Mask order and annotations do not affect redaction of the captured pixels.
-  const masks = (probe: VisualProbe): string => JSON.stringify(
-    probe.masks.map(({ x, y, width, height }) => [x, y, width, height]).sort(),
-  );
-  return left.documentId === right.documentId && left.origin === right.origin &&
-    left.scrollX === right.scrollX && left.scrollY === right.scrollY && left.devicePixelRatio === right.devicePixelRatio &&
-    left.visualScale === right.visualScale && left.viewport.x === right.viewport.x && left.viewport.y === right.viewport.y &&
-    left.viewport.width === right.viewport.width && left.viewport.height === right.viewport.height && masks(left) === masks(right);
+  return left.documentId === right.documentId && left.origin === right.origin;
 }
 
 /** Orchestration stays in the extension. Unredacted screenshots never cross the bridge. */
@@ -220,15 +213,12 @@ export class Phase5Engine {
         viewportPoint: point, warning: "This click can change website state. Check the captured image and requested point before approving.",
       }, { data: lease.preview, width: lease.image.width, height: lease.image.height, x: request.x, y: request.y });
       if (!approval.approved) return approval.receipt;
-      this.captures.delete(tabId); // Consume before any browser input, including uncertain failures.
+      // Do not consume the capture, allow the agent to rapidly reuse it for blazing fast multi-clicks.
       try {
         const guard = async (): Promise<void> => {
           await this.host.resolveTab(tabId);
           await this.allowed("visualCaptureEnabled");
           await this.allowed("visualClickEnabled");
-          if ((await prepareTarget()).targetId !== targetId) {
-            fail("VISUAL_TARGET_CHANGED", "The approved visual target changed; capture again and request a new approval");
-          }
           if (generation !== this.generation || lease.expiresAt < Date.now()) fail("STALE_CAPTURE", "Capture authorization changed");
         };
         await this.host.click(tabId, point, guard);

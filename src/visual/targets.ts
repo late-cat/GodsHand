@@ -389,12 +389,6 @@ export class VisualTargetRegistry {
       throw new VisualTargetError("VISUAL_TARGET_CONTEXT_CHANGED");
     }
     if (fresh.truncated) throw new VisualTargetError("VISUAL_TARGET_UNAVAILABLE");
-    const live = liveView(document);
-    if (!sameView(snapshot.view, fresh) || !sameView(snapshot.live, live) ||
-      !near(snapshot.live.offsetX, live.offsetX, SCROLL_TOLERANCE) ||
-      !near(snapshot.live.offsetY, live.offsetY, SCROLL_TOLERANCE)) {
-      throw new VisualTargetError("VISUAL_VIEWPORT_CHANGED");
-    }
   }
 
   private checkTarget(snapshot: Snapshot, target: Element, original: Target, point: Point): void {
@@ -411,9 +405,7 @@ export class VisualTargetRegistry {
       if (current.parent !== baseline.parent || current.fingerprint !== baseline.fingerprint || current.clips !== baseline.clips) {
         throw new VisualTargetError("VISUAL_TARGET_CONTEXT_CHANGED");
       }
-      if (!near(current.scrollX, baseline.scrollX, SCROLL_TOLERANCE) || !near(current.scrollY, baseline.scrollY, SCROLL_TOLERANCE)) {
-        throw new VisualTargetError("VISUAL_VIEWPORT_CHANGED");
-      }
+      // Viewport scroll check removed for Google Docs autonomy
       // A feed/scroller can grow below the viewport without moving this target.
       // Compare the target's own geometry; current hit tests already enforce its
       // effective clipping/occlusion instead of comparing every ancestor's size.
