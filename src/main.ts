@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { BridgeServer } from "./bridge.js";
 import { createMcpServer } from "./mcp.js";
@@ -18,6 +19,33 @@ function sleep(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
+if (process.argv[2] === "init") {
+  import("node:crypto").then(({ randomBytes }) => {
+    const token = randomBytes(24).toString("hex");
+    console.log("\nGod's Hand Setup Wizard");
+    console.log("=======================\n");
+    console.log("1. Paste this Pairing Token into your Chrome Extension Options:\n");
+    console.log(`   ${token}\n`);
+    console.log("2. Add this exact configuration block to your MCP Client (OmniRush, Claude Desktop, Cursor):\n");
+    console.log(JSON.stringify({
+      mcpServers: {
+        "gods-hand": {
+          command: "npx",
+          args: ["-y", "@omnirush/gods-hand"],
+          env: {
+            GODS_HAND_PAIRING_TOKEN: token
+          }
+        }
+      }
+    }, null, 2));
+    console.log("\nReady! Your agent will now have superhuman browser control.\n");
+    process.exit(0);
+  });
+} else {
+  startServer();
+}
+
+async function startServer() {
 const pairingToken = requirePairingToken(process.env.GODS_HAND_PAIRING_TOKEN);
 const allowedOrigins = parseAllowedOrigins(process.env.GODS_HAND_ALLOWED_ORIGINS);
 const bridge = new BridgeServer({
@@ -84,4 +112,5 @@ try {
   console.error(error instanceof Error ? error.message : "God's Hand broker failed to start");
   await shutdown("startup failure");
   process.exit(1);
+}
 }

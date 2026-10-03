@@ -11,8 +11,9 @@ export function assertLoopbackHost(host: string): void {
 }
 
 export function parseAllowedOrigins(value: string | undefined): string[] {
+  const DEFAULT_PUBLIC_EXTENSION_ID = "chrome-extension://khopgbnimbjbmjcnfcpgibenfgkfeida";
   if (typeof value !== "string" || value.trim().length === 0) {
-    throw new Error("GODS_HAND_ALLOWED_ORIGINS must contain one or more Chrome extension Origins");
+    return validateAllowedOrigins([DEFAULT_PUBLIC_EXTENSION_ID]);
   }
 
   const origins = value
