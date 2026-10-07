@@ -30,6 +30,7 @@ import { TabSessionManager } from "./session-manager.js";
 import { InputSequenceRunner, type InputContext } from "./input-runner.js";
 import type { KeyPressRequest } from "../input/events.js";
 import { ActionJournal } from "./action-journal.js";
+import type { Phase5Payloads } from "../phase5/schemas.js";
 
 const DEFAULT_BRIDGE_URL = "ws://127.0.0.1:8765/bridge";
 const MIN_RECONNECT_DELAY_MS = 250;
@@ -325,7 +326,7 @@ function scheduleAgentRequest(
     try {
       assertAgent(connection, context);
       if (signal.aborted) { abort(); return; }
-      connection.port.postMessage({ type: "request", id, method, payload, deadlineAt } satisfies AgentRequest);
+      connection.port.postMessage({ type: "request", id, method, payload, deadlineAt, ...(context?.traceId === undefined ? {} : { traceId: context.traceId }) } satisfies AgentRequest);
       posted = true;
     } catch (error) {
       fail(error instanceof Error ? error : new Error("Unable to contact page agent"));
@@ -502,7 +503,11 @@ async function scrollPage(payload: ScrollRequest, context?: RequestContext): Pro
   return phase5.semanticMutation(tabId, async () => {
     const connection = await currentAgent(tabId, payload.frameId ?? 0, context);
     const result = await scheduleAgentRequest(connection, "scroll", payload, context);
-    return { tabId, frameId: connection.frameId, ...result };
+    if (payload.expected) {
+      const verification = await scheduleAgentRequest(connection, "wait", { condition: payload.expected, timeoutMs: 2_000 }, context);
+      if (verification.satisfied !== true) throw Object.assign(new Error("scroll postcondition was not observed"), { code: "POSTCONDITION_FAILED", inputMayHaveBeenDispatched: true });
+    }
+    return { tabId, frameId: connection.frameId, ...result, taskSuccessVerified: payload.expected !== undefined };
   });
 }
 
@@ -519,7 +524,7 @@ async function executeActPage(payload: ActRequest, context?: RequestContext): Pr
     if (!preparedAction) throw new Error("INVALID_AGENT_ACTION");
     if (preparedAction.execution !== "native") {
       const logical = await scheduleAgentRequest(connection, "act_logical", payload, context);
-      return { tabId, frameId: connection.frameId, ...logical };
+      return { tabId, frameId: connection.frameId, ...logical, taskSuccessVerified: payload.expected !== undefined && payload.verificationMode !== "none" };
     }
 
     const nativeInput = preparedAction.nativeInput as Record<string, unknown> | undefined;
@@ -539,12 +544,99 @@ async function executeActPage(payload: ActRequest, context?: RequestContext): Pr
         assertAgent(connection, context);
         await controller.key(tabId, plan.key, inputOptions(context));
       }
+      const verificationMode = payload.verificationMode ?? (payload.expected ? "strict" : "none");
+      if (verificationMode === "none") {
+        return {
+          tabId,
+          frameId: connection.frameId,
+          action: {
+            status: "ok",
+            actionId: payload.actionId,
+            kind: payload.kind,
+            ref: payload.ref,
+            execution: "native",
+            verificationState: "not_requested",
+          },
+        };
+      }
       const verified = await scheduleAgentRequest(connection, "act_verify", { ...payload, phase: "verify" }, context);
-      return { tabId, frameId: connection.frameId, ...verified };
+       return { tabId, frameId: connection.frameId, ...verified, taskSuccessVerified: true };
     } catch (error) {
       throw Object.assign(error instanceof Error ? error : new Error("Verification failed after native input"), { inputMayHaveBeenDispatched: true });
     }
   });
+}
+
+type SemanticDragPayload = Phase5Payloads["semantic_drag"];
+
+function dragPoint(value: unknown): { x: number; y: number } {
+  const point = asRecord(value);
+  if (point.coordinateSpace !== "top-viewport-css-px" || point.complete === false ||
+    typeof point.x !== "number" || !Number.isFinite(point.x) || typeof point.y !== "number" || !Number.isFinite(point.y)) {
+    throw Object.assign(new Error("Drag preparation did not provide complete top-frame coordinates"), { code: "UNSUPPORTED_FRAME_INPUT", inputMayHaveBeenDispatched: false });
+  }
+  return { x: point.x, y: point.y };
+}
+
+async function executeSemanticDragPage(payload: SemanticDragPayload, context: RequestContext, onDispatched?: () => void): Promise<Record<string, unknown>> {
+  const tabId = await resolveSessionTab(payload.tabId, context);
+  return phase5.semanticMutation(tabId, async () => {
+    const connection = await currentAgent(tabId, payload.frameId ?? 0, context);
+    const prepared = await scheduleAgentRequest(connection, "drag_prepare", {
+      source: payload.source,
+      target: payload.target,
+    }, context);
+    const source = dragPoint(prepared.source);
+    const target = dragPoint(prepared.target);
+    await getDebuggerController().drag(tabId, [
+      { atMs: 0, ...source },
+      { atMs: payload.durationMs ?? 250, ...target },
+    ], "left", inputOptions(context));
+    onDispatched?.();
+    let verified = false;
+    if (payload.expected) {
+      const result = await scheduleAgentRequest(connection, "wait", { condition: payload.expected, timeoutMs: 2_000 }, context);
+      if (result.satisfied !== true) throw Object.assign(new Error("drag postcondition was not observed"), { code: "POSTCONDITION_FAILED", inputMayHaveBeenDispatched: true });
+      verified = true;
+    }
+    return {
+      tabId,
+      frameId: connection.frameId,
+      action: {
+        status: "ok",
+        actionId: payload.actionId,
+        kind: "drag",
+        execution: "native",
+        verificationState: verified ? "verified" : "not_requested",
+        taskSuccessVerified: verified,
+      },
+    };
+  });
+}
+
+async function semanticDragPage(payload: SemanticDragPayload, context: RequestContext): Promise<Record<string, unknown>> {
+  const tabId = await resolveSessionTab(payload.tabId, context);
+  const agent = await currentAgent(tabId, payload.frameId ?? 0, context);
+  const epoch = inputEpoch(tabId);
+  if (!agent.documentId || !epoch) throw new Error("DOCUMENT_ID_UNAVAILABLE");
+  const claimWork = actionJournal.claim({ tabId, documentId: agent.documentId, epoch }, payload.actionId, { ...payload, tabId });
+  let claim;
+  try { claim = await context.run("action.claim", () => claimWork); }
+  catch (error) {
+    void claimWork.then((late) => late.duplicate ? undefined : actionJournal.finish(late.receiptId, { inputMayHaveBeenDispatched: false, failure: error })).catch(() => undefined);
+    throw error;
+  }
+  if (claim.duplicate) return { ...claim.receipt, duplicate: true };
+  let executed = false;
+  try {
+    const result = await executeSemanticDragPage({ ...payload, tabId }, context, () => { executed = true; });
+    await actionJournal.finish(claim.receiptId, { inputMayHaveBeenDispatched: true, verified: payload.expected !== undefined });
+    return { ...result, receiptId: claim.receiptId };
+  } catch (error) {
+    const inputMayHaveBeenDispatched = executed || (error instanceof Error && "inputMayHaveBeenDispatched" in error && error.inputMayHaveBeenDispatched === true);
+    await actionJournal.finish(claim.receiptId, { inputMayHaveBeenDispatched, failure: error }).catch(() => undefined);
+    throw Object.assign(error instanceof Error ? error : new Error("Drag failed"), { inputMayHaveBeenDispatched });
+  }
 }
 
 async function actPage(payload: ActRequest, context: RequestContext): Promise<Record<string, unknown>> {
@@ -565,7 +657,7 @@ async function actPage(payload: ActRequest, context: RequestContext): Promise<Re
   try {
     const result = await executeActPage({ ...payload, tabId }, context);
     executed = true;
-    await actionJournal.finish(claim.receiptId, { inputMayHaveBeenDispatched: true, verified: payload.expected !== undefined });
+    await actionJournal.finish(claim.receiptId, { inputMayHaveBeenDispatched: true, verified: payload.expected !== undefined && payload.verificationMode !== "none" });
     return { ...result, receiptId: claim.receiptId };
   } catch (error) {
     const inputMayHaveBeenDispatched = executed || (error instanceof Error && "inputMayHaveBeenDispatched" in error && error.inputMayHaveBeenDispatched === true);
@@ -639,6 +731,25 @@ async function keyPress(payload: KeyPressRequest, context: RequestContext): Prom
   });
 }
 
+async function mediaState(payload: { tabId?: number | undefined; frameId?: number | undefined }, context: RequestContext): Promise<Record<string, unknown>> {
+  const tabId = await resolveSessionTab(payload.tabId, context);
+  const connection = await currentAgent(tabId, payload.frameId ?? 0, context);
+  const result = await scheduleAgentRequest(connection, "media_state", {}, context);
+  return { tabId, frameId: connection.frameId, ...result };
+}
+
+async function mediaControl(payload: { tabId?: number | undefined; frameId?: number | undefined; control: string; volume?: number | undefined }, context: RequestContext): Promise<Record<string, unknown>> {
+  const tabId = await resolveSessionTab(payload.tabId, context);
+  return phase5.semanticMutation(tabId, async () => {
+    const connection = await currentAgent(tabId, payload.frameId ?? 0, context);
+    const result = await scheduleAgentRequest(connection, "media_control", {
+      control: payload.control,
+      ...(payload.volume === undefined ? {} : { volume: payload.volume }),
+    }, context);
+    return { tabId, frameId: connection.frameId, ...result };
+  });
+}
+
 async function handleBridgeRequest(request: BridgeRequest, context: RequestContext): Promise<Record<string, unknown>> {
   context.check("request.dispatch");
   switch (request.method) {
@@ -657,6 +768,8 @@ async function handleBridgeRequest(request: BridgeRequest, context: RequestConte
     case "input_sequence_status": return context.run("input.status", () => inputRunner.status(request.payload.sequenceId, request.payload.tabId));
     case "input_sequence_cancel": return context.run("input.cancel", () => inputRunner.cancel(request.payload.sequenceId, request.payload.tabId));
     case "input_key_press": return keyPress(request.payload, context);
+    case "media_state": return mediaState(request.payload, context);
+    case "media_control": return mediaControl(request.payload, context);
     case "visual_regions": return phase5.regions(request.payload.tabId, context);
     case "visual_capture": return phase5.capture(request.payload as VisualCaptureRequest, context);
     case "visual_click": return phase5.click(request.payload as VisualClickRequest, context);
@@ -681,6 +794,8 @@ async function handleBridgeRequest(request: BridgeRequest, context: RequestConte
       return scrollPage(request.payload, context);
     case "act":
       return actPage(request.payload, context);
+    case "semantic_drag":
+      return semanticDragPage(request.payload, context);
     case "wait":
       return waitPage(request.payload, context);
     case "hello":
@@ -727,13 +842,13 @@ function handleBridgeMessage(messageText: string, source: WebSocket): void {
   }
   const budget = message.method === "hello" ? 5_000 : BRIDGE_REQUEST_TIMEOUTS[message.method];
   // Return a stage error before the broker's outer timer expires.
-  const context = new RequestContext(Math.min(message.deadlineAt ?? Date.now() + budget, Date.now() + budget) - 100);
+  const context = new RequestContext(Math.min(message.deadlineAt ?? Date.now() + budget, Date.now() + budget) - 100, message.traceId ?? message.id);
   activeRequests.set(context, source);
   void handleBridgeRequest(message, context)
-    .then((payload) => sendBridge(createSuccessResponse(message, payload), source))
+    .then((payload) => sendBridge(createSuccessResponse(message, payload, context.observability()), source))
     .catch((error: unknown) => {
       const disposition = error instanceof Error && "inputMayHaveBeenDispatched" in error && typeof error.inputMayHaveBeenDispatched === "boolean" ? error.inputMayHaveBeenDispatched : undefined;
-      sendBridge(createErrorResponse(message, errorCode(error), errorMessage(error), requestStage(error), disposition), source);
+      sendBridge(createErrorResponse(message, errorCode(error), errorMessage(error), requestStage(error), disposition, context.observability()), source);
     }).finally(() => { activeRequests.delete(context); context.close(); }).catch(() => undefined);
 }
 
@@ -874,15 +989,22 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 chrome.tabs.onUpdated.addListener((tabId, change) => {
   if (change.status === "complete") navigatingTabs.delete(tabId);
-  if (sessions.get(tabId) && (change.status === "loading" || change.url)) {
+  if (sessions.get(tabId) && change.status === "loading") {
     documentVersions.set(tabId, (documentVersions.get(tabId) ?? 0) + 1);
-    if (change.status === "loading") navigatingTabs.add(tabId);
+    navigatingTabs.add(tabId);
     phase5.invalidateVisual(tabId);
     void inputRunner.cancelTab(tabId, "DOCUMENT_CHANGED").catch(() => undefined);
     closeAgentsForTab(tabId);
     if (debuggerController?.isAttached(tabId)) {
       void debuggerController.invalidateInputContext(tabId).catch(() => undefined);
     }
+    return;
+  }
+  // YouTube and other SPAs can update the URL without replacing the document.
+  // Invalidate capture-bound visual targets, but keep the page agent and native
+  // input context alive until Chrome reports a real loading transition.
+  if (sessions.get(tabId) && change.url) {
+    phase5.invalidateVisual(tabId);
   }
 });
 

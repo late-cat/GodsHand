@@ -17,6 +17,11 @@ interface Candidate {
   shadowPath: string[];
 }
 
+interface SemanticLease {
+  valueHash: string;
+  node: SemanticNode;
+}
+
 export class SemanticResolutionError extends Error {
   public readonly code: string;
 
@@ -264,6 +269,7 @@ export class SemanticCollector {
   private lastMutationAt = Date.now();
   private currentSnapshot: SemanticSnapshot | null = null;
   private readonly refToElement = new Map<string, Element>();
+  private readonly leases = new Map<string, SemanticLease>();
   private lastUrl = location.href;
 
   public constructor() {
@@ -306,6 +312,7 @@ export class SemanticCollector {
     const nodes: SemanticNode[] = [];
     let omittedNodeCount = 0;
     this.refToElement.clear();
+    this.leases.clear();
     if (this.currentSnapshot === null || dirtyAtStart) this.revision += 1;
 
     for (const candidate of candidates) {
@@ -313,6 +320,10 @@ export class SemanticCollector {
       const node = this.describe(candidate.element, candidate.shadowPath, options.includeValues === true);
       if (!node) continue;
       this.refToElement.set(node.ref, candidate.element);
+      this.leases.set(node.ref, {
+        valueHash: this.valueHash(candidate.element),
+        node,
+      });
       const inViewport = node.rect ? isElementInViewport(candidate.element, candidate.element.getBoundingClientRect()) : false;
       if (!options.includeOffscreen && !inViewport) continue;
       const haystack = `${node.role} ${node.name} ${node.description ?? ""}`.toLocaleLowerCase();
@@ -358,21 +369,59 @@ export class SemanticCollector {
     });
   }
 
+  /** Resolve two semantic selectors from one bounded, current snapshot. This
+   * avoids carrying a source ref from one find through a second find that may
+   * advance the document revision. */
+  public findPair(source: FindOptions, target: FindOptions): {
+    snapshot: SemanticSnapshot;
+    source: ResolvedSemanticTarget;
+    target: ResolvedSemanticTarget;
+  } {
+    const snapshot = this.observe({ includeOffscreen: false, limit: 500 });
+    const match = (options: FindOptions): SemanticNode | undefined => {
+      const query = normalize(options.query).toLocaleLowerCase();
+      const role = normalize(options.role).toLocaleLowerCase();
+      for (const node of snapshot.nodes) {
+        const haystack = `${node.role} ${node.name} ${node.description ?? ""}`.toLocaleLowerCase();
+        if (query && !haystack.includes(query)) continue;
+        if (role && node.role.toLocaleLowerCase() !== role) continue;
+        return node;
+      }
+      return undefined;
+    };
+    const sourceNode = match(source);
+    const targetNode = match(target);
+    if (!sourceNode || !targetNode) throw new SemanticResolutionError("REF_NOT_FOUND", "drag source or target was not found");
+    if (sourceNode.ref === targetNode.ref) throw new SemanticResolutionError("INVALID_ACTION", "drag source and target must be different elements");
+    return {
+      snapshot,
+      source: this.resolve(sourceNode.ref, snapshot.snapshotId, snapshot.revision),
+      target: this.resolve(targetNode.ref, snapshot.snapshotId, snapshot.revision),
+    };
+  }
+
   public resolve(ref: string, snapshotId?: string, revision?: number): ResolvedSemanticTarget {
     const snapshot = this.currentSnapshot ?? this.observe({ includeOffscreen: true });
     if (snapshotId && snapshot.snapshotId !== snapshotId) {
       throw new SemanticResolutionError("STALE_SNAPSHOT", "snapshot belongs to a different document");
     }
-    if (revision !== undefined && snapshot.revision !== revision) {
-      throw new SemanticResolutionError("STALE_SNAPSHOT", "page changed after the target was observed");
+    if (snapshot.url !== location.href) {
+      throw new SemanticResolutionError("STALE_SNAPSHOT", "page navigated after the target was observed");
     }
-    if (revision !== undefined && this.dirty) {
+    if (revision !== undefined && snapshot.revision !== revision) {
       throw new SemanticResolutionError("STALE_SNAPSHOT", "page changed after the target was observed");
     }
     const element = this.refToElement.get(ref);
     const node = snapshot.nodes.find((candidate) => candidate.ref === ref);
     if (!element || !node) {
       throw new SemanticResolutionError("REF_NOT_FOUND", "semantic target is no longer present");
+    }
+    // MutationObserver dirtiness is document-wide. Revalidate the lease before
+    // rejecting it: clocks, ads, and other unrelated mutations must not make an
+    // unchanged target unusable, while replacement or a changed target still
+    // fails closed. A later observed revision remains a hard boundary above.
+    if (!this.matchesLease(ref, element, node)) {
+      throw new SemanticResolutionError("STALE_SNAPSHOT", "page changed after the target was observed");
     }
     if (!this.isActionable(element)) {
       throw new SemanticResolutionError("NOT_ACTIONABLE", "semantic target is hidden, disabled, or empty");
@@ -478,10 +527,67 @@ export class SemanticCollector {
     return node;
   }
 
+  private valueHash(element: Element): string {
+    const input = element as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
+    return "value" in input ? hash(String(input.value ?? "")) : "";
+  }
+
+  private matchesLease(ref: string, element: Element, node: SemanticNode): boolean {
+    if (element.ownerDocument !== document || !element.isConnected) return false;
+    const lease = this.leases.get(ref);
+    if (!lease || lease.node !== node) return false;
+
+    const current = this.describe(element, node.fingerprint.shadowPath, node.value !== undefined);
+    if (!current) return false;
+    if (!sameFingerprint(current.fingerprint, node.fingerprint)) return false;
+    if (current.role !== node.role || current.tagName !== node.tagName || current.name !== node.name) return false;
+    if ((current.description ?? "") !== (node.description ?? "")) return false;
+    if (!sameState(current.state, node.state)) return false;
+    if (!sameActions(current.actions, node.actions)) return false;
+    if (!sameBounds(current.rect, node.rect) || !sameBoundsList(current.clientRects, node.clientRects)) return false;
+    return this.valueHash(element) === lease.valueHash;
+  }
+
   private isActionable(element: Element): boolean {
     const rect = element.getBoundingClientRect();
     return !hasHiddenAncestor(element) &&
       getComputedStyle(element).pointerEvents !== "none" &&
       !isDisabled(element) && rect.width > 0 && rect.height > 0;
   }
+}
+
+function sameFingerprint(left: SemanticFingerprint, right: SemanticFingerprint): boolean {
+  return left.tagName === right.tagName &&
+    left.role === right.role &&
+    left.nameHash === right.nameHash &&
+    left.textHash === right.textHash &&
+    left.ancestorHash === right.ancestorHash &&
+    left.shadowPath.length === right.shadowPath.length &&
+    left.shadowPath.every((part, index) => part === right.shadowPath[index]);
+}
+
+function sameState(left: SemanticState, right: SemanticState): boolean {
+  // Focus is deliberately excluded: a focus transition is not a target
+  // replacement and the action executor may focus the target itself.
+  return left.visible === right.visible &&
+    left.enabled === right.enabled &&
+    left.editable === right.editable &&
+    left.sensitive === right.sensitive &&
+    left.checked === right.checked &&
+    left.expanded === right.expanded &&
+    left.selected === right.selected &&
+    left.required === right.required;
+}
+
+function sameActions(left: SemanticAction[], right: SemanticAction[]): boolean {
+  return left.length === right.length && left.every((action, index) => action === right[index]);
+}
+
+function sameBounds(left: ViewportBounds | null, right: ViewportBounds | null): boolean {
+  if (left === null || right === null) return left === right;
+  return left.x === right.x && left.y === right.y && left.width === right.width && left.height === right.height;
+}
+
+function sameBoundsList(left: ViewportBounds[], right: ViewportBounds[]): boolean {
+  return left.length === right.length && left.every((bounds, index) => sameBounds(bounds, right[index] ?? null));
 }

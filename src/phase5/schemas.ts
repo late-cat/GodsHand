@@ -4,6 +4,17 @@ import { sequenceStartSchema, sequenceStatusSchema, sequenceCancelSchema, keyPre
 const tabId = z.number().int().positive().max(2_147_483_647).optional();
 const frameId = z.number().int().nonnegative().max(2_147_483_647).optional();
 const id = z.string().min(1).max(128);
+const semanticSelector = z.object({
+  query: z.string().min(1).max(8_000),
+  role: z.string().min(1).max(64).optional(),
+  limit: z.number().int().min(1).max(10).optional(),
+}).strict();
+const dragCondition = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("text"), value: z.string().min(1).max(512) }).strict(),
+  z.object({ kind: z.literal("textGone"), value: z.string().min(1).max(512) }).strict(),
+  z.object({ kind: z.literal("url"), value: z.string().min(1).max(512) }).strict(),
+  z.object({ kind: z.literal("stable"), stableMs: z.number().int().min(50).max(30_000).optional() }).strict(),
+]);
 export const rectSchema = z.object({
   x: z.number().finite().min(0).max(32_768),
   y: z.number().finite().min(0).max(32_768),
@@ -19,6 +30,16 @@ export const phase5Schemas = {
   input_sequence_status: sequenceStatusSchema,
   input_sequence_cancel: sequenceCancelSchema,
   input_key_press: keyPressSchema,
+  semantic_drag: z.object({
+    tabId,
+    frameId,
+    actionId: id,
+    source: semanticSelector,
+    target: semanticSelector,
+    button: z.literal("left").optional(),
+    durationMs: z.number().int().min(0).max(10_000).optional(),
+    expected: dragCondition.optional(),
+  }).strict(),
   visual_regions: z.object({ tabId }).strict(),
   visual_capture: z.object({
     tabId,
@@ -44,6 +65,13 @@ export const phase5Schemas = {
   native_tools: z.object({ tabId, frameId }).strict(),
   native_call: z.object({ tabId, frameId, toolId: id, invocationId: id, input: z.record(z.string(), z.unknown()) }).strict(),
   native_result: z.object({ receiptId: id }).strict(),
+  media_state: z.object({ tabId, frameId }).strict(),
+  media_control: z.object({
+    tabId,
+    frameId,
+    control: z.enum(["setVolume", "ensureUnmuted", "ensurePlaying"]),
+    volume: z.number().finite().min(0).max(1).optional(),
+  }).strict(),
   batch_read: z.object({
     tabId,
     operations: z.array(z.discriminatedUnion("method", [

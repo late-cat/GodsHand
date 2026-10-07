@@ -26,13 +26,17 @@ export const BRIDGE_REQUEST_TIMEOUTS = {
   native_tools: 15_000,
   native_call: 35_000,
   native_result: 5_000,
+  media_state: 5_000,
+  media_control: 15_000,
   batch_read: 50_000,
+  semantic_drag: 30_000,
 } as const;
 
 export const AGENT_REQUEST_TIMEOUTS = {
   observe: 12_000,
   find: 12_000,
   scroll: 12_000,
+  drag_prepare: 12_000,
   act_prepare: 12_000,
   act_logical: 15_000,
   act_verify: 12_000,
@@ -41,6 +45,8 @@ export const AGENT_REQUEST_TIMEOUTS = {
   visual_prepare: 8_000,
   native_tools: 5_000,
   native_call: 18_000,
+  media_state: 5_000,
+  media_control: 12_000,
 } as const;
 
 export type BridgeRequestTimeoutMethod = keyof typeof BRIDGE_REQUEST_TIMEOUTS;

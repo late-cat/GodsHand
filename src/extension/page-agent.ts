@@ -21,6 +21,7 @@ import type {
   AgentScrollPayload,
   AgentWaitPayload,
 } from "./agent-protocol.js";
+import type { MediaControl, MediaState } from "../observation/types.js";
 
 const GLOBAL_KEY = "__godsHandPageAgentV3";
 
@@ -57,6 +58,10 @@ function safeString(value: unknown, limit = 256): string | undefined {
 
 function safeInteger(value: unknown, min: number, max: number): number | undefined {
   return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max ? value : undefined;
+}
+
+function safeNumber(value: unknown, min: number, max: number): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= min && value <= max ? value : undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -98,6 +103,8 @@ function parseAction(value: unknown): ActionRequest {
   const snapshotId = safeString(value.snapshotId, 128);
   const revision = safeInteger(value.revision, 0, Number.MAX_SAFE_INTEGER);
   const inputMode = value.inputMode === "logical" || value.inputMode === "native" ? value.inputMode : undefined;
+  const verificationMode = value.verificationMode === "none" || value.verificationMode === "lightweight" || value.verificationMode === "strict" ? value.verificationMode : undefined;
+  const verificationTimeoutMs = safeInteger(value.verificationTimeoutMs, 50, 10_000);
   const action: ActionRequest = {
     actionId,
     ref,
@@ -105,6 +112,8 @@ function parseAction(value: unknown): ActionRequest {
     ...(snapshotId === undefined ? {} : { snapshotId }),
     ...(revision === undefined ? {} : { revision }),
     ...(inputMode === undefined ? {} : { inputMode }),
+    ...(verificationMode === undefined ? {} : { verificationMode }),
+    ...(verificationTimeoutMs === undefined ? {} : { verificationTimeoutMs }),
   };
   const inputValue = safeString(value.value, 8_000);
   const key = safeString(value.key, 128);
@@ -323,6 +332,7 @@ class PageAgentRuntime {
         id: request.id,
         ok: true,
         payload: asRecord(payload),
+        ...(request.traceId === undefined ? {} : { traceId: request.traceId }),
       });
     } catch (error) {
       const details = toAgentError(error);
@@ -333,7 +343,7 @@ class PageAgentRuntime {
         ...details,
         ...(typeof stage === "string" && /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(stage) ? { stage } : {}),
         ...(["act_logical", "scroll"].includes(request.method) ? { inputMayHaveBeenDispatched } : {}),
-      } });
+      }, ...(request.traceId === undefined ? {} : { traceId: request.traceId }) });
     }
   }
 
@@ -368,6 +378,10 @@ class PageAgentRuntime {
         this.nativeTools ??= new PageNativeTools();
         return this.nativeTools.call({ toolId: request.payload.toolId, invocationId: request.payload.invocationId, input: request.payload.input });
       }
+      case "media_state":
+        return { media: this.readMediaState() };
+      case "media_control":
+        return { media: await this.controlMedia(request.payload, deadline) };
       case "observe": {
         const snapshot = this.collector.observe(parseObservePayload(request.payload));
         return { snapshot };
@@ -378,6 +392,8 @@ class PageAgentRuntime {
       }
       case "scroll":
         return this.scroll(request.payload);
+      case "drag_prepare":
+        return this.prepareDrag(request.payload);
       case "act_prepare":
         return this.prepareAction(request.payload);
       case "act_logical":
@@ -401,6 +417,7 @@ class PageAgentRuntime {
     if (direction !== undefined && !["up", "down", "left", "right"].includes(direction)) {
       throw new AgentInputError("INVALID_SCROLL", "scroll direction is unsupported");
     }
+    await settleDom();
     const element = ref ? this.collector.resolve(ref, snapshotId, revision).element : null;
     if (element && !direction) {
       element.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
@@ -425,8 +442,38 @@ class PageAgentRuntime {
     return { snapshot };
   }
 
+  private async prepareDrag(payload: unknown): Promise<Record<string, unknown>> {
+    if (!isRecord(payload) || !isRecord(payload.source) || !isRecord(payload.target)) {
+      throw new AgentInputError("INVALID_DRAG", "drag source and target selectors are required");
+    }
+    const selector = (value: Record<string, unknown>): { query: string; role?: string; limit?: number } => {
+      const query = safeString(value.query, 8_000);
+      const role = safeString(value.role, 64);
+      const limit = safeInteger(value.limit, 1, 10);
+      if (!query) throw new AgentInputError("INVALID_DRAG", "drag selectors require a non-empty query");
+      return { query, ...(role === undefined ? {} : { role }), ...(limit === undefined ? {} : { limit }) };
+    };
+    await settleDom();
+    const pair = this.collector.findPair(selector(payload.source), selector(payload.target));
+    const sourcePoint = nativePointForElement(pair.source.element);
+    const targetPoint = nativePointForElement(pair.target.element);
+    if (!sourcePoint.complete || !targetPoint.complete) {
+      throw new AgentInputError("UNSUPPORTED_FRAME_INPUT", "drag targets must be in the top frame");
+    }
+    if (!hitTestMatches(pair.source.element, sourcePoint.x, sourcePoint.y) || !hitTestMatches(pair.target.element, targetPoint.x, targetPoint.y)) {
+      throw new AgentInputError("TARGET_OCCLUDED", "drag target is not the hit-tested element at its action point");
+    }
+    return {
+      snapshotId: pair.snapshot.snapshotId,
+      revision: pair.snapshot.revision,
+      source: { ref: pair.source.node.ref, x: sourcePoint.x, y: sourcePoint.y, coordinateSpace: "top-viewport-css-px" },
+      target: { ref: pair.target.node.ref, x: targetPoint.x, y: targetPoint.y, coordinateSpace: "top-viewport-css-px" },
+    };
+  }
+
   private async prepareAction(payload: unknown): Promise<Record<string, unknown>> {
     const request = parseAction(payload);
+    await settleDom();
     const resolved = this.collector.resolve(request.ref, request.snapshotId, request.revision);
     const beforeRevision = resolved.snapshot.revision;
     if (request.kind === "fill") {
@@ -475,10 +522,21 @@ class PageAgentRuntime {
 
   private async executeLogicalAction(payload: unknown, deadline?: OperationDeadline): Promise<Record<string, unknown>> {
     const request = parseAction(payload);
+    await settleDom();
     const resolved = this.collector.resolve(request.ref, request.snapshotId, request.revision);
     const beforeRevision = resolved.snapshot.revision;
     const element = resolved.element as HTMLElement;
     if (request.kind === "fill") assertFillable(element);
+    // Logical execution does not go through the native prepare path, so keep
+    // the same visible-target occlusion guard when a dirty snapshot is
+    // revalidated rather than rejected for an unrelated mutation. Stable
+    // logical actions retain their existing offscreen behavior.
+    if (this.collector.isDirty() && resolved.node.state.visible) {
+      const point = nativePointForElement(element);
+      if (!hitTestMatches(element, point.x, point.y)) {
+        throw new AgentInputError("TARGET_OCCLUDED", "target is not the hit-tested element at its action point");
+      }
+    }
     element.focus({ preventScroll: true });
 
     deadline?.throwIfExpired("agent.act_logical.input");
@@ -512,9 +570,13 @@ class PageAgentRuntime {
     await settleDom();
     this.collector.markDirty();
     const snapshot = this.collector.observe({ includeOffscreen: false, limit: 300 });
-    if (request.expected) {
-      const verified = await this.waitForCondition(request.expected, 10_000, deadline);
+    const verificationMode = request.verificationMode ?? (request.expected ? "strict" : "none");
+    if (verificationMode === "strict" && request.expected) {
+      const verified = await this.waitForCondition(request.expected, request.verificationTimeoutMs ?? 2_000, deadline);
       if (!verified) throw new AgentInputError("POSTCONDITION_FAILED", "action postcondition was not observed");
+    } else if (verificationMode === "lightweight" && request.expected) {
+      const verified = await this.waitForCondition(request.expected, request.verificationTimeoutMs ?? 250, deadline);
+      if (!verified) throw new AgentInputError("POSTCONDITION_NOT_OBSERVED", "action postcondition was not observed within the lightweight budget");
     }
     return {
       action: {
@@ -536,8 +598,10 @@ class PageAgentRuntime {
     const kind = safeString(payload.kind, 32) as ActionRequest["kind"] | undefined;
     const ref = safeString(payload.ref, 128) ?? "unknown";
     const expected = payload.expected === undefined ? undefined : parseCondition(payload.expected);
-    if (expected && !(await this.waitForCondition(expected, 10_000, deadline))) {
-      throw new AgentInputError("POSTCONDITION_FAILED", "action postcondition was not observed");
+    const verificationMode = payload.verificationMode === "lightweight" || payload.verificationMode === "strict" ? payload.verificationMode : expected ? "strict" : "none";
+    const verificationTimeoutMs = safeInteger(payload.verificationTimeoutMs, 50, 10_000) ?? (verificationMode === "lightweight" ? 250 : 2_000);
+    if (verificationMode !== "none" && expected && !(await this.waitForCondition(expected, verificationTimeoutMs, deadline))) {
+      throw new AgentInputError(verificationMode === "lightweight" ? "POSTCONDITION_NOT_OBSERVED" : "POSTCONDITION_FAILED", "action postcondition was not observed");
     }
     const snapshot = this.collector.observe({ includeOffscreen: false, limit: 300 });
     return {
@@ -561,6 +625,61 @@ class PageAgentRuntime {
     const satisfied = await this.waitForCondition(condition, timeoutMs, deadline);
     const snapshot = this.collector.observe({ includeOffscreen: false, limit: 300 });
     return { condition, satisfied, snapshot };
+  }
+
+  private findMedia(): HTMLMediaElement | null {
+    const media = Array.from(document.querySelectorAll("audio,video")) as HTMLMediaElement[];
+    return media.find((candidate) => {
+      const rect = candidate.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && !candidate.ended;
+    }) ?? media[0] ?? null;
+  }
+
+  private readMediaState(): MediaState {
+    const media = this.findMedia();
+    if (!media) return { found: false };
+    const state: MediaState = {
+      found: true,
+      kind: media instanceof HTMLVideoElement ? "video" : "audio",
+      paused: media.paused,
+      muted: media.muted,
+      volume: media.volume,
+      currentTime: media.currentTime,
+      readyState: media.readyState,
+      ended: media.ended,
+      playbackRate: media.playbackRate,
+    };
+    if (Number.isFinite(media.duration)) state.duration = media.duration;
+    return state;
+  }
+
+  private async controlMedia(payload: unknown, deadline?: OperationDeadline): Promise<MediaState> {
+    if (!isRecord(payload)) throw new AgentInputError("INVALID_MEDIA_CONTROL", "media control payload must be an object");
+    const control = payload.control;
+    if (!["setVolume", "ensureUnmuted", "ensurePlaying"].includes(String(control))) {
+      throw new AgentInputError("INVALID_MEDIA_CONTROL", "unsupported media control");
+    }
+    const media = this.findMedia();
+    if (!media) throw new AgentInputError("MEDIA_NOT_FOUND", "no audio or video element is present");
+    const typedControl = control as MediaControl;
+    if (typedControl === "setVolume") {
+      const volume = safeNumber(payload.volume, 0, 1);
+      if (volume === undefined) throw new AgentInputError("INVALID_MEDIA_CONTROL", "setVolume requires a number from 0 to 1");
+      media.volume = volume;
+      media.muted = volume === 0;
+    } else if (typedControl === "ensureUnmuted") {
+      media.muted = false;
+      if (media.volume === 0) media.volume = 0.5;
+    } else {
+      deadline?.throwIfExpired("agent.media.play");
+      if (media.ended) media.currentTime = 0;
+      if (media.paused) {
+        try { await media.play(); }
+        catch { throw new AgentInputError("MEDIA_PLAY_FAILED", "media playback was rejected by the page"); }
+      }
+    }
+    await settleDom();
+    return this.readMediaState();
   }
 
   private async waitForCondition(condition: WaitCondition, timeoutMs: number, deadline?: OperationDeadline): Promise<boolean> {

@@ -7,6 +7,7 @@ import type {
   WaitRequest,
 } from "./observation/types.js";
 import { isPhase5Method, parsePhase5Payload, type Phase5Method, type Phase5Payloads } from "./phase5/schemas.js";
+import type { TraceMetadata } from "./observability.js";
 
 export const BRIDGE_PROTOCOL_VERSION = 1 as const;
 // Semantic snapshots are structured data rather than raw screenshots, but a
@@ -49,6 +50,7 @@ export type BridgeRequest<M extends BridgeMethod = BridgeMethod> = M extends Bri
       method: M;
       payload: BridgePayloadByMethod[M];
       deadlineAt?: number;
+      traceId?: string;
     }
   : never;
 
@@ -58,6 +60,7 @@ export interface BridgeSuccessResponse {
   method: BridgeMethod;
   ok: true;
   payload: Record<string, unknown>;
+  observability?: TraceMetadata;
 }
 
 export interface BridgeErrorResponse {
@@ -71,6 +74,7 @@ export interface BridgeErrorResponse {
     stage?: string;
     inputMayHaveBeenDispatched?: boolean;
   };
+  observability?: TraceMetadata;
 }
 
 export type BridgeResponse = BridgeSuccessResponse | BridgeErrorResponse;
@@ -123,6 +127,27 @@ function readDeadlineAt(record: Record<string, unknown>): number | undefined {
     throw new BridgeProtocolError("INVALID_FIELD", "deadlineAt must be a positive safe-integer timestamp");
   }
   return value;
+}
+
+function readTraceId(record: Record<string, unknown>): string | undefined {
+  return readOptionalString(record, "traceId", 128);
+}
+
+function readObservability(value: unknown): TraceMetadata | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value) || typeof value.traceId !== "string" || typeof value.totalMs !== "number" || !Array.isArray(value.spans)) {
+    throw new BridgeProtocolError("INVALID_FIELD", "observability must be bounded trace metadata");
+  }
+  if (value.traceId.length === 0 || value.traceId.length > 128 || !Number.isFinite(value.totalMs) || value.totalMs < 0 || value.spans.length > 64) {
+    throw new BridgeProtocolError("INVALID_FIELD", "observability metadata is out of bounds");
+  }
+  const spans = value.spans.map((span) => {
+    if (!isRecord(span) || typeof span.stage !== "string" || typeof span.durationMs !== "number" || !/^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(span.stage) || !Number.isFinite(span.durationMs) || span.durationMs < 0) {
+      throw new BridgeProtocolError("INVALID_FIELD", "observability span is invalid");
+    }
+    return { stage: span.stage, durationMs: Math.round(span.durationMs) };
+  });
+  return { traceId: value.traceId, totalMs: Math.round(value.totalMs), spans };
 }
 
 function readErrorStage(record: Record<string, unknown>): string | undefined {
@@ -240,14 +265,20 @@ function readFindPayload(value: unknown): FindRequest {
 function readScrollPayload(value: unknown): ScrollRequest {
   if (!isRecord(value)) throw new BridgeProtocolError("INVALID_PAYLOAD", "scroll payload must be an object");
   const ref = readOptionalString(value, "ref", 128);
+  const snapshotId = readOptionalString(value, "snapshotId", 128);
+  const revision = readOptionalInteger(value, "revision", 0, Number.MAX_SAFE_INTEGER);
   const direction = readEnum(value, "direction", ["up", "down", "left", "right"] as const);
   const amount = readOptionalInteger(value, "amount", 1, 10_000);
+  const expected = "expected" in value ? readWaitCondition(value.expected) : undefined;
   if (!ref && !direction) throw new BridgeProtocolError("INVALID_FIELD", "scroll requires ref or direction");
   return {
     ...readTabContext(value),
     ...(ref === undefined ? {} : { ref }),
+    ...(snapshotId === undefined ? {} : { snapshotId }),
+    ...(revision === undefined ? {} : { revision }),
     ...(direction === undefined ? {} : { direction }),
     ...(amount === undefined ? {} : { amount }),
+    ...(expected === undefined ? {} : { expected }),
   };
 }
 
@@ -289,6 +320,10 @@ function readActPayload(value: unknown): ActRequest {
   const inputValue = readOptionalString(value, "value", 8_000);
   const key = readOptionalString(value, "key", 128);
   const expected = "expected" in value ? readWaitCondition(value.expected) : undefined;
+  const verificationMode = readEnum(value, "verificationMode", ["none", "lightweight", "strict"] as const);
+  const verificationTimeoutMs = readOptionalInteger(value, "verificationTimeoutMs", 50, 10_000);
+  if (verificationMode === "none" && expected !== undefined) throw new BridgeProtocolError("INVALID_FIELD", "verificationMode none cannot include expected");
+  if (verificationMode === "strict" && expected === undefined) throw new BridgeProtocolError("INVALID_FIELD", "strict verification requires expected");
   if ((kind === "fill" || kind === "select") && inputValue === undefined) {
     throw new BridgeProtocolError("INVALID_FIELD", `${kind} requires value`);
   }
@@ -306,6 +341,8 @@ function readActPayload(value: unknown): ActRequest {
     ...(inputValue === undefined ? {} : { value: inputValue }),
     ...(key === undefined ? {} : { key }),
     ...(expected === undefined ? {} : { expected }),
+    ...(verificationMode === undefined ? {} : { verificationMode }),
+    ...(verificationTimeoutMs === undefined ? {} : { verificationTimeoutMs }),
   };
 }
 
@@ -344,21 +381,24 @@ function readRequest(value: Record<string, unknown>): BridgeRequest {
   const id = readString(value, "id", 128);
   const method = readMethod(value.method);
   const deadlineAt = readDeadlineAt(value);
+  const traceId = readTraceId(value);
   return {
     kind: "request",
     id,
     method,
     payload: readPayload(method, value.payload),
     ...(deadlineAt === undefined ? {} : { deadlineAt }),
+    ...(traceId === undefined ? {} : { traceId }),
   } as BridgeRequest;
 }
 
 function readResponse(value: Record<string, unknown>): BridgeResponse {
   const id = readString(value, "id", 128);
   const method = readMethod(value.method);
+  const observability = readObservability(value.observability);
   if (value.ok === true) {
     if (!isRecord(value.payload)) throw new BridgeProtocolError("INVALID_PAYLOAD", "successful response payload must be an object");
-    return { kind: "response", id, method, ok: true, payload: value.payload };
+    return { kind: "response", id, method, ok: true, payload: value.payload, ...(observability === undefined ? {} : { observability }) };
   }
   if (value.ok === false && isRecord(value.error)) {
     const stage = readErrorStage(value.error);
@@ -374,6 +414,7 @@ function readResponse(value: Record<string, unknown>): BridgeResponse {
         ...(stage === undefined ? {} : { stage }),
         ...(inputMayHaveBeenDispatched === undefined ? {} : { inputMayHaveBeenDispatched }),
       },
+      ...(observability === undefined ? {} : { observability }),
     };
   }
   throw new BridgeProtocolError("INVALID_RESPONSE", "response must contain ok and a valid payload or error");
@@ -408,6 +449,7 @@ export function createRequest<M extends BridgeMethod>(
   method: M,
   payload: BridgePayloadByMethod[M],
   deadlineAt?: number,
+  traceId?: string,
 ): BridgeRequest<M> {
   const validatedDeadlineAt = deadlineAt === undefined ? undefined : readDeadlineAt({ deadlineAt });
   return {
@@ -416,14 +458,16 @@ export function createRequest<M extends BridgeMethod>(
     method,
     payload,
     ...(validatedDeadlineAt === undefined ? {} : { deadlineAt: validatedDeadlineAt }),
+    ...(traceId === undefined ? {} : { traceId }),
   } as BridgeRequest<M>;
 }
 
 export function createSuccessResponse(
   request: Pick<BridgeRequest, "id" | "method">,
   payload: Record<string, unknown>,
+  observability?: TraceMetadata,
 ): BridgeSuccessResponse {
-  return { kind: "response", id: request.id, method: request.method, ok: true, payload };
+  return { kind: "response", id: request.id, method: request.method, ok: true, payload, ...(observability === undefined ? {} : { observability }) };
 }
 
 export function createErrorResponse(
@@ -432,6 +476,7 @@ export function createErrorResponse(
   message: string,
   stage?: string,
   inputMayHaveBeenDispatched?: boolean,
+  observability?: TraceMetadata,
 ): BridgeErrorResponse {
   const validatedStage = stage === undefined ? undefined : readErrorStage({ stage });
   return {
@@ -440,5 +485,6 @@ export function createErrorResponse(
     method: request.method,
     ok: false,
     error: { code, message, ...(validatedStage === undefined ? {} : { stage: validatedStage }), ...(inputMayHaveBeenDispatched === undefined ? {} : { inputMayHaveBeenDispatched }) },
+    ...(observability === undefined ? {} : { observability }),
   };
 }

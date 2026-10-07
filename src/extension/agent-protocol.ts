@@ -8,8 +8,8 @@ import type {
   WaitCondition,
 } from "../observation/types.js";
 
-export type AgentMethod = "observe" | "find" | "scroll" | "act_prepare" | "act_logical" | "act_verify" | "wait"
-  | "visual_probe" | "visual_prepare" | "native_tools" | "native_call";
+export type AgentMethod = "observe" | "find" | "scroll" | "drag_prepare" | "act_prepare" | "act_logical" | "act_verify" | "wait"
+  | "visual_probe" | "visual_prepare" | "native_tools" | "native_call" | "media_state" | "media_control";
 
 export interface AgentRequest {
   type: "request";
@@ -17,6 +17,7 @@ export interface AgentRequest {
   method: AgentMethod;
   payload: unknown;
   deadlineAt?: number;
+  traceId?: string;
 }
 
 export interface AgentSuccessResponse {
@@ -24,6 +25,7 @@ export interface AgentSuccessResponse {
   id: string;
   ok: true;
   payload: Record<string, unknown>;
+  traceId?: string;
 }
 
 export interface AgentErrorResponse {
@@ -31,6 +33,7 @@ export interface AgentErrorResponse {
   id: string;
   ok: false;
   error: { code: string; message: string; stage?: string; inputMayHaveBeenDispatched?: boolean };
+  traceId?: string;
 }
 
 export type AgentResponse = AgentSuccessResponse | AgentErrorResponse;

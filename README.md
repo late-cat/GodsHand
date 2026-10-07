@@ -100,6 +100,8 @@ The broker exposes these tools:
 - `page_scroll` — scrolls or brings a semantic reference into view.
 - `page_act` — performs typed, revision-checked actions.
 - `page_wait` — waits for semantic state instead of arbitrary sleeps.
+- `page_media_state` — reads audio/video mute, volume, paused, and playback-time state.
+- `page_media_control` — sets media volume or ensures media is unmuted/playing.
 - `page_visual_regions` — locates non-semantic surfaces without a screenshot.
 - `page_capture` — returns a locally redacted/cropped JPEG as an MCP image block.
 - `page_visual_click` — locally approved, capture-bound CDP point click.
@@ -107,6 +109,19 @@ The broker exposes these tools:
 - `page_native_call` — requests approval and invokes an exact discovered tool once.
 - `page_native_result` — reads a receipt; website output requires local sharing.
 - `page_batch_read` — batches 1–3 typed observation/discovery operations.
+
+### Agent browser routing
+
+When this MCP server is connected and the target tab is enabled in God's Hand,
+God's Hand is the mandatory browser-control provider. The host agent must use
+the `page_*` tools here and must not substitute a generic/editor built-in
+Browser tool. Reuse the current enabled selected tab; do not ask for a URL when
+an enabled target already exists.
+
+For a Google Form or similar form, use `page_observe` or `page_find` to locate
+the controls in the current tab, then use `page_act` with `fill`, `select`, and
+`click` actions for the fields and submit control. If no enabled target exists,
+have the user enable the target tab in God's Hand before proceeding.
 
 ## Phase 5: visual fallback
 

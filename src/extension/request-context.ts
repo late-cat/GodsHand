@@ -1,16 +1,22 @@
 import { OperationDeadline, OperationDeadlineError } from "../deadline.js";
+import { boundedTrace, elapsedMs, MAX_TRACE_SPANS, type TraceMetadata, type TraceSpan } from "../observability.js";
 
 /** One absolute budget and pinned grant for a single MCP request. Jobs have
  * their own execution lifetime after a successful, durable submission. */
 export class RequestContext {
   public readonly deadline: OperationDeadline;
+  public readonly traceId: string;
   private readonly controller = new AbortController();
   private readonly timer: ReturnType<typeof setTimeout>;
+  private readonly startedAt = performance.now();
+  private readonly spans: TraceSpan[] = [];
+  private traceTruncated = false;
   private target: { tabId: number; epoch: string } | undefined;
   private abortCode: "OPERATION_TIMEOUT" | "OPERATION_ABORTED" | undefined;
 
-  public constructor(deadlineAt: number) {
+  public constructor(deadlineAt: number, traceId: string = crypto.randomUUID()) {
     this.deadline = new OperationDeadline(deadlineAt);
+    this.traceId = traceId.slice(0, 128);
     const remaining = Math.max(0, deadlineAt - Date.now());
     this.timer = setTimeout(() => this.abort("OPERATION_TIMEOUT"), Math.min(remaining, 2_147_483_647));
   }
@@ -33,6 +39,7 @@ export class RequestContext {
 
   public async run<T>(stage: string, operation: (signal: AbortSignal) => Promise<T>, capMs?: number): Promise<T> {
     this.check(stage);
+    const stageStartedAt = performance.now();
     let original: unknown;
     try {
       return await this.deadline.run(stage, (deadlineSignal) => {
@@ -61,7 +68,19 @@ export class RequestContext {
       // Preserve typed input disposition/cleanup without copying page payloads.
       if (original !== undefined && !(error instanceof OperationDeadlineError && error.code === "OPERATION_TIMEOUT")) throw original;
       throw error;
+    } finally {
+      if (this.spans.length >= MAX_TRACE_SPANS) this.traceTruncated = true;
+      else this.spans.push({ stage, durationMs: elapsedMs(stageStartedAt) });
     }
+  }
+
+  public observability(): TraceMetadata {
+    return boundedTrace({
+      traceId: this.traceId,
+      totalMs: elapsedMs(this.startedAt),
+      spans: [...this.spans],
+      ...(this.traceTruncated ? { truncated: true } : {}),
+    });
   }
 
   public close(): void { clearTimeout(this.timer); }

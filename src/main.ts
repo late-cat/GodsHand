@@ -1,8 +1,19 @@
 #!/usr/bin/env node
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { BridgeServer } from "./bridge.js";
 import { createMcpServer } from "./mcp.js";
 import { parseAllowedOrigins } from "./security.js";
+
+const moduleDirectory = dirname(fileURLToPath(import.meta.url));
+for (const envPath of [join(process.cwd(), ".env"), join(moduleDirectory, "../.env")]) {
+  if (existsSync(envPath)) {
+    process.loadEnvFile(envPath);
+    break;
+  }
+}
 
 const PORT_RETRY_COUNT = 20;
 const PORT_RETRY_DELAY_MS = 100;

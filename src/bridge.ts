@@ -27,6 +27,7 @@ import {
 import { WebSocketServer, WebSocket, type RawData } from "ws";
 import { BRIDGE_REQUEST_TIMEOUTS, type BridgeRequestTimeoutMethod } from "./timeouts.js";
 import { OperationDeadline, OperationDeadlineError } from "./deadline.js";
+import { boundedTrace, elapsedMs, type TraceMetadata } from "./observability.js";
 
 const DEFAULT_HELLO_TIMEOUT_MS = 5_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = BRIDGE_REQUEST_TIMEOUTS.wait;
@@ -42,6 +43,8 @@ const MAX_BUFFERED_OUTPUT_BYTES = 4 * 1024 * 1024;
 const SOCKET_CLOSE_GRACE_MS = 100;
 const MAX_EXPIRED_REQUESTS_PER_CONNECTION = 256;
 const EXPIRED_REQUEST_RETENTION_MS = 60_000;
+const HEARTBEAT_STALE_AFTER_MS = 60_000;
+const MAX_DIAGNOSTIC_REASON_LENGTH = 256;
 
 const STDERR_LOGGER: Pick<Console, "info" | "warn"> = {
   info: (...args: unknown[]) => console.error(...args),
@@ -69,6 +72,41 @@ export interface BridgeHealth {
   connected: boolean;
   clientType: "extension" | null;
   uptimeSeconds: number;
+  lifecycleState: "stopped" | "starting" | "listening" | "stopping";
+  connectionState: "disconnected" | "connecting" | "connected" | "closing";
+  transportState: "down" | "open" | "closing";
+  connectedAt: string | null;
+  disconnectedAt: string | null;
+  connectionAttempts: number;
+  reconnectCount: number;
+  pendingConnections: number;
+  lastMessageAt: string | null;
+  lastHeartbeatAt: string | null;
+  heartbeat: {
+    status: "unknown" | "healthy" | "stale";
+    lastReceivedAt: string | null;
+    lastRespondedAt: string | null;
+  };
+  lastClose: BridgeCloseDiagnostic | null;
+  lastError: BridgeErrorDiagnostic | null;
+  // Keep the close/error fields available at the top level for lightweight
+  // health consumers that do not want to traverse diagnostic objects.
+  lastCloseCode: number | null;
+  lastCloseReason: string | null;
+  lastErrorCode: string | null;
+  lastErrorReason: string | null;
+}
+
+export interface BridgeCloseDiagnostic {
+  at: string;
+  code: number;
+  reason: string;
+}
+
+export interface BridgeErrorDiagnostic {
+  at: string;
+  code: string;
+  reason: string;
 }
 
 export interface ExtensionPingResult {
@@ -88,6 +126,8 @@ interface PendingRequest {
   resolve: (payload: Record<string, unknown>) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
+  traceId: string;
+  startedAt: number;
 }
 
 interface ExpiredRequest {
@@ -105,19 +145,22 @@ interface ClientConnection {
   helloTimer: NodeJS.Timeout;
   closeTimer: NodeJS.Timeout | null;
   expiredRequests: Map<string, ExpiredRequest>;
+  closed: boolean;
 }
 
 export class BridgeRequestError extends Error {
   public readonly code: string;
   public readonly stage: string | undefined;
   public readonly inputMayHaveBeenDispatched: boolean | undefined;
+  public readonly observability: TraceMetadata | undefined;
 
-  public constructor(code: string, message: string, stage?: string, inputMayHaveBeenDispatched?: boolean) {
+  public constructor(code: string, message: string, stage?: string, inputMayHaveBeenDispatched?: boolean, observability?: TraceMetadata) {
     super(message);
     this.name = "BridgeRequestError";
     this.code = code;
     this.stage = stage;
     this.inputMayHaveBeenDispatched = inputMayHaveBeenDispatched;
+    this.observability = observability;
   }
 }
 
@@ -174,6 +217,29 @@ function isSafePingErrorCode(code: string): boolean {
   ]).has(code);
 }
 
+function diagnosticTimestamp(at = Date.now()): string {
+  return new Date(at).toISOString();
+}
+
+function diagnosticReason(value: unknown): string {
+  const text = typeof value === "string"
+    ? value
+    : value instanceof Error
+      ? value.message
+      : "unspecified";
+  const sanitized = text.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
+  return (sanitized || "unspecified").slice(0, MAX_DIAGNOSTIC_REASON_LENGTH);
+}
+
+function diagnosticErrorCode(error: unknown): string {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = error.code;
+    if (typeof code === "string" && code.length > 0) return code.slice(0, 64);
+    if (typeof code === "number" && Number.isFinite(code)) return String(code);
+  }
+  return "BRIDGE_ERROR";
+}
+
 function writeJson(response: ServerResponse, statusCode: number, body: unknown): void {
   const text = JSON.stringify(body);
   response.statusCode = statusCode;
@@ -206,6 +272,17 @@ export class BridgeServer {
   private pendingUpgrades = 0;
   private startPromise: Promise<void> | null = null;
   private closePromise: Promise<void> | null = null;
+  private lifecycleState: BridgeHealth["lifecycleState"] = "stopped";
+  private connectedAt: string | null = null;
+  private disconnectedAt: string | null = null;
+  private connectionAttempts = 0;
+  private reconnectCount = 0;
+  private lastMessageAt: string | null = null;
+  private lastHeartbeatAt: string | null = null;
+  private lastHeartbeatAtMs: number | null = null;
+  private lastHeartbeatRespondedAt: string | null = null;
+  private lastClose: BridgeCloseDiagnostic | null = null;
+  private lastError: BridgeErrorDiagnostic | null = null;
 
   public constructor(options: BridgeServerOptions) {
     const host = options.host ?? LOOPBACK_HOST;
@@ -265,9 +342,13 @@ export class BridgeServer {
       return this.startPromise;
     }
 
+    this.lifecycleState = "starting";
+
     const promise = new Promise<void>((resolve, reject) => {
       const onError = (error: Error) => {
         this.httpServer.off("listening", onListening);
+        this.recordError(error);
+        this.lifecycleState = "stopped";
         reject(error);
       };
       const onListening = () => {
@@ -280,6 +361,7 @@ export class BridgeServer {
         this.boundPort = address.port;
         this.started = true;
         this.startedAt = Date.now();
+        this.lifecycleState = "listening";
         resolve();
       };
 
@@ -290,6 +372,8 @@ export class BridgeServer {
       } catch (error) {
         this.httpServer.off("error", onError);
         this.httpServer.off("listening", onListening);
+        this.recordError(error);
+        this.lifecycleState = "stopped";
         reject(error instanceof Error ? error : new Error("Unable to start bridge listener"));
       }
     });
@@ -319,6 +403,7 @@ export class BridgeServer {
 
   private async performClose(): Promise<void> {
     this.stopping = true;
+    this.lifecycleState = "stopping";
 
     if (this.startPromise) {
       await this.startPromise.catch(() => undefined);
@@ -365,6 +450,7 @@ export class BridgeServer {
     }
     this.started = false;
     this.boundPort = null;
+    this.lifecycleState = "stopped";
   }
 
   private closeWebSocketServer(): Promise<void> {
@@ -399,6 +485,14 @@ export class BridgeServer {
       !this.stopping &&
       connection?.authenticated === true &&
       connection.socket.readyState === WebSocket.OPEN;
+    const connectionState = this.connectionState();
+    const heartbeatStatus = !connected || this.lastHeartbeatAtMs === null
+      ? "unknown"
+      : Date.now() - this.lastHeartbeatAtMs > HEARTBEAT_STALE_AFTER_MS
+        ? "stale"
+        : "healthy";
+    const lastClose = this.lastClose === null ? null : { ...this.lastClose };
+    const lastError = this.lastError === null ? null : { ...this.lastError };
     return {
       service: "gods-hand-broker",
       protocolVersion: BRIDGE_PROTOCOL_VERSION,
@@ -407,6 +501,27 @@ export class BridgeServer {
       connected,
       clientType: connected ? "extension" : null,
       uptimeSeconds: this.startedAt === 0 ? 0 : Math.max(0, Math.floor((Date.now() - this.startedAt) / 1_000)),
+      lifecycleState: this.lifecycleState,
+      connectionState,
+      transportState: connectionState === "disconnected" ? "down" : connectionState === "closing" ? "closing" : "open",
+      connectedAt: this.connectedAt,
+      disconnectedAt: this.disconnectedAt,
+      connectionAttempts: this.connectionAttempts,
+      reconnectCount: this.reconnectCount,
+      pendingConnections: this.pendingUpgrades,
+      lastMessageAt: this.lastMessageAt,
+      lastHeartbeatAt: this.lastHeartbeatAt,
+      heartbeat: {
+        status: heartbeatStatus,
+        lastReceivedAt: this.lastHeartbeatAt,
+        lastRespondedAt: this.lastHeartbeatRespondedAt,
+      },
+      lastClose,
+      lastError,
+      lastCloseCode: lastClose?.code ?? null,
+      lastCloseReason: lastClose?.reason ?? null,
+      lastErrorCode: lastError?.code ?? null,
+      lastErrorReason: lastError?.reason ?? null,
     };
   }
 
@@ -447,6 +562,55 @@ export class BridgeServer {
     }
   }
 
+  private connectionState(): BridgeHealth["connectionState"] {
+    const connection = this.activeConnection;
+    if (connection) {
+      if (connection.socket.readyState === WebSocket.CLOSING) return "closing";
+      if (connection.authenticated && connection.socket.readyState === WebSocket.OPEN) return "connected";
+      return "connecting";
+    }
+    return this.connections.size > 0 ? "connecting" : "disconnected";
+  }
+
+  private recordError(error: unknown, fallbackReason = "bridge transport error"): void {
+    this.recordErrorCode(
+      diagnosticErrorCode(error),
+      error instanceof Error ? error.message : fallbackReason,
+    );
+  }
+
+  private recordErrorCode(code: string, reason: string): void {
+    this.lastError = {
+      at: diagnosticTimestamp(),
+      code: code.slice(0, 64),
+      reason: diagnosticReason(reason),
+    };
+  }
+
+  private recordClose(code: number, reason: unknown): void {
+    this.lastClose = {
+      at: diagnosticTimestamp(),
+      code: Number.isInteger(code) && code >= 0 ? code : 1006,
+      reason: diagnosticReason(reason),
+    };
+  }
+
+  private recordReceivedMessage(): void {
+    this.lastMessageAt = diagnosticTimestamp();
+  }
+
+  private recordSentMessage(message: BridgeMessage): void {
+    this.lastMessageAt = diagnosticTimestamp();
+    if (message.kind === "response" && message.method === "ping") {
+      this.lastHeartbeatRespondedAt = diagnosticTimestamp();
+    }
+  }
+
+  private recordHeartbeat(): void {
+    this.lastHeartbeatAtMs = Date.now();
+    this.lastHeartbeatAt = diagnosticTimestamp(this.lastHeartbeatAtMs);
+  }
+
   public async requestExtension<M extends Exclude<BridgeMethod, "hello">>(
     method: M,
     payload: BridgePayloadByMethod[M],
@@ -459,7 +623,8 @@ export class BridgeServer {
     ) {
       throw new BridgeRequestError("EXTENSION_NOT_CONNECTED", "extension is not ready");
     }
-    return this.sendRequest(connection, createRequest(method, payload));
+    const traceId = randomUUID();
+    return this.sendRequest(connection, createRequest(method, payload, undefined, traceId));
   }
 
   private handleHttpRequest(request: IncomingMessage, response: ServerResponse): void {
@@ -580,7 +745,9 @@ export class BridgeServer {
       }, this.helloTimeoutMs),
       closeTimer: null,
       expiredRequests: new Map(),
+      closed: false,
     };
+    this.connectionAttempts += 1;
     this.connections.set(socket, connection);
 
     socket.on("message", (data: RawData, isBinary: boolean) => {
@@ -588,8 +755,13 @@ export class BridgeServer {
         this.closeConnection(connection, 1008, "invalid bridge state");
       });
     });
-    socket.on("close", () => this.handleClose(connection));
-    socket.on("error", () => this.handleClose(connection));
+    socket.on("close", (code, reason) => this.handleClose(connection, code, reason));
+    socket.on("error", (error) => {
+      this.recordError(error);
+      // The close event owns connection teardown and records the definitive
+      // close code/reason. Calling teardown here would replace a useful close
+      // code with a synthetic 1006 before the close event arrives.
+    });
   }
 
   private async handleMessage(connection: ClientConnection, data: RawData, isBinary: boolean): Promise<void> {
@@ -601,6 +773,8 @@ export class BridgeServer {
       return;
     }
 
+    this.recordReceivedMessage();
+
     let message: BridgeMessage;
     try {
       message = parseBridgeMessage(rawDataToText(data));
@@ -608,6 +782,7 @@ export class BridgeServer {
       const protocolError = error instanceof BridgeProtocolError
         ? error
         : new BridgeProtocolError("INVALID_MESSAGE", "invalid bridge message");
+      this.recordError(protocolError);
       this.closeConnection(connection, 1007, protocolError.code);
       return;
     }
@@ -655,6 +830,8 @@ export class BridgeServer {
       connection.clientId = connection.originId;
       connection.sessionId = randomUUID();
       this.activeConnection = connection;
+      if (this.connectedAt !== null) this.reconnectCount += 1;
+      this.connectedAt = diagnosticTimestamp();
       this.sendSuccess(connection.socket, request, {
         protocolVersion: BRIDGE_PROTOCOL_VERSION,
         sessionId: connection.sessionId,
@@ -665,6 +842,7 @@ export class BridgeServer {
     }
 
     if (request.method === "ping") {
+      this.recordHeartbeat();
       this.sendSuccess(connection.socket, request, {
         nonce: request.payload.nonce,
         serverTime: new Date().toISOString(),
@@ -707,14 +885,38 @@ export class BridgeServer {
     // runs (for example after a busy event loop). Treat it as known late too.
     if (Date.now() >= pending.deadlineAt) {
       this.rememberExpiredRequest(connection, response.id, pending);
-      pending.reject(new BridgeRequestError("BRIDGE_TIMEOUT", "extension did not answer in time", "bridge_response"));
+      this.recordErrorCode("BRIDGE_TIMEOUT", "extension did not answer in time");
+      pending.reject(new BridgeRequestError("BRIDGE_TIMEOUT", "extension did not answer in time", "bridge_response", undefined, this.traceFor(pending)));
       return;
     }
+    if (response.method === "ping" && response.ok) this.recordHeartbeat();
     if (!response.ok) {
-      pending.reject(new BridgeRequestError(response.error.code, response.error.message, response.error.stage, response.error.inputMayHaveBeenDispatched));
+      this.recordErrorCode(response.error.code, "extension request failed");
+      pending.reject(new BridgeRequestError(
+        response.error.code,
+        response.error.message,
+        response.error.stage,
+        response.error.inputMayHaveBeenDispatched,
+        this.traceFor(pending, response.observability),
+      ));
       return;
     }
-    pending.resolve(response.payload);
+    pending.resolve({
+      ...response.payload,
+      __godsHandTrace: this.traceFor(pending, response.observability),
+    });
+  }
+
+  private traceFor(pending: PendingRequest, extensionTrace?: TraceMetadata): TraceMetadata {
+    const bridgeDuration = elapsedMs(pending.startedAt);
+    return boundedTrace({
+      traceId: pending.traceId,
+      totalMs: bridgeDuration,
+      spans: [
+        ...(extensionTrace?.spans ?? []),
+        { stage: "bridge.round_trip", durationMs: bridgeDuration },
+      ],
+    });
   }
 
   private responseMatches(
@@ -763,7 +965,10 @@ export class BridgeServer {
     }
   }
 
-  private handleClose(connection: ClientConnection): void {
+  private handleClose(connection: ClientConnection, code = 1006, reason: unknown = "connection closed"): void {
+    if (connection.closed) return;
+    connection.closed = true;
+    const wasAuthenticated = connection.authenticated;
     clearTimeout(connection.helloTimer);
     connection.expiredRequests.clear();
     connection.authenticated = false;
@@ -775,6 +980,8 @@ export class BridgeServer {
     if (this.activeConnection === connection) {
       this.activeConnection = null;
     }
+    if (wasAuthenticated) this.disconnectedAt = diagnosticTimestamp();
+    this.recordClose(code, Buffer.isBuffer(reason) ? reason.toString("utf8") : reason);
     this.rejectPendingForSocket(
       connection.socket,
       "EXTENSION_DISCONNECTED",
@@ -833,12 +1040,13 @@ export class BridgeServer {
       throw new BridgeRequestError("OUTPUT_LIMIT", "bridge output buffer is full");
     }
     socket.send(encoded);
+    this.recordSentMessage(message);
   }
 
   private closeConnection(connection: ClientConnection, code: number, reason: string): void {
     clearTimeout(connection.helloTimer);
     if (connection.socket.readyState === WebSocket.CLOSED) {
-      this.handleClose(connection);
+      this.handleClose(connection, code, reason);
       return;
     }
 
@@ -929,7 +1137,8 @@ export class BridgeServer {
         }
         this.pending.delete(request.id);
         this.rememberExpiredRequest(connection, request.id, current);
-        current.reject(new BridgeRequestError("BRIDGE_TIMEOUT", "extension did not answer in time", "bridge_response"));
+        this.recordErrorCode("BRIDGE_TIMEOUT", "extension did not answer in time");
+        current.reject(new BridgeRequestError("BRIDGE_TIMEOUT", "extension did not answer in time", "bridge_response", undefined, this.traceFor(current)));
       }, remainingMs);
       const pending: PendingRequest = {
         socket: connection.socket,
@@ -939,6 +1148,8 @@ export class BridgeServer {
         resolve,
         reject,
         timer,
+        traceId: request.traceId ?? request.id,
+        startedAt: performance.now(),
       };
       this.pending.set(request.id, pending);
       try {
@@ -946,6 +1157,7 @@ export class BridgeServer {
       } catch (error) {
         clearTimeout(timer);
         this.pending.delete(request.id);
+        if (error instanceof BridgeRequestError) this.recordErrorCode(error.code, "unable to send bridge request");
         reject(error instanceof Error ? error : new BridgeRequestError("BRIDGE_REQUEST_FAILED", "unable to send bridge request"));
       }
     });

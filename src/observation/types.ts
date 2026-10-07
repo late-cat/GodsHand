@@ -88,6 +88,7 @@ export interface FindOptions {
 }
 
 export type InputMode = "native" | "logical";
+export type VerificationMode = "none" | "lightweight" | "strict";
 export type ActionKind = "click" | "fill" | "select" | "press" | "scroll";
 
 export interface WaitCondition {
@@ -115,6 +116,8 @@ export interface ActionRequest {
   value?: string;
   key?: string;
   expected?: WaitCondition;
+  verificationMode?: VerificationMode;
+  verificationTimeoutMs?: number;
 }
 
 export interface NativeInputPlan {
@@ -167,8 +170,11 @@ export interface ScrollRequest {
   tabId?: number;
   frameId?: number;
   ref?: string;
+  snapshotId?: string;
+  revision?: number;
   direction?: "up" | "down" | "left" | "right";
   amount?: number;
+  expected?: WaitCondition;
 }
 
 export interface ObserveRequest extends ObserveOptions {
@@ -192,3 +198,18 @@ export interface WaitRequest {
   condition: WaitCondition;
   timeoutMs?: number;
 }
+
+export interface MediaState {
+  found: boolean;
+  kind?: "audio" | "video";
+  paused?: boolean;
+  muted?: boolean;
+  volume?: number;
+  currentTime?: number;
+  duration?: number;
+  readyState?: number;
+  ended?: boolean;
+  playbackRate?: number;
+}
+
+export type MediaControl = "setVolume" | "ensureUnmuted" | "ensurePlaying";
