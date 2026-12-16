@@ -81,6 +81,13 @@ export class SharedBridge implements BridgeClient {
     try {
       return await this.callPeer({ op: "request", method, payload }, budget) as Record<string, unknown>;
     } catch (error) {
+      // An older server in charge does not know how to open Chrome, so this one does it.
+      if (this.outdatedOwner && (error as { code?: string }).code === "EXTENSION_NOT_CONNECTED" && await this.options.openBrowser?.().catch(() => false)) {
+        for (const end = Date.now() + (this.options.extensionWaitMs ?? 0); Date.now() < end;) {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          if ((await this.pingExtension()).connected) return await this.callPeer({ op: "request", method, payload }, budget) as Record<string, unknown>;
+        }
+      }
       if (this.outdatedOwner && ["INVALID_FIELD", "UNKNOWN_METHOD"].includes((error as { code?: string }).code ?? "")) {
         throw new BridgeRequestError("OLDER_SERVER_RUNNING", "Another open editor is running an older God's Hand that does not know this action. Ask the user to quit and reopen their other editors, then try again");
       }

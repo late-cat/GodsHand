@@ -62,8 +62,25 @@ function toBounds(rect: DOMRect): ViewportBounds {
   };
 }
 
+/**
+ * Text as it looks on screen: "Quality" and "720p" in two columns are two words,
+ * though nothing in the page's source separates them.
+ */
+export function separateWords(element: Element): string {
+  // Reading styles is slow, and long text reads well enough without it.
+  if (!element.childElementCount || element.getElementsByTagName("*").length > 40) return element.textContent ?? "";
+  let text = "";
+  for (const node of element.childNodes) {
+    if (node.nodeType === Node.TEXT_NODE) text += node.textContent;
+    if (node.nodeType !== Node.ELEMENT_NODE || ["SCRIPT", "STYLE", "NOSCRIPT"].includes((node as Element).tagName)) continue;
+    const { display } = getComputedStyle(node as Element);
+    text += ["inline", "contents"].includes(display) ? separateWords(node as Element) : ` ${separateWords(node as Element)} `;
+  }
+  return text;
+}
+
 function getText(element: Element): string {
-  return redactText(element.textContent ?? "", 320);
+  return redactText(separateWords(element), 320);
 }
 
 function isContentEditable(element: Element): boolean {
@@ -424,6 +441,9 @@ export class SemanticCollector {
     };
   }
 
+  /** What a ref stands for, as last seen. */
+  public known(ref: string): string | undefined { const node = this.leases.get(ref)?.node; return node && `${node.role} ${node.name}`; }
+
   public elementFor(ref: string): Element | null { return this.refToElement.get(ref) ?? null; }
 
   public resolve(ref: string, snapshotId?: string, revision?: number): ResolvedSemanticTarget {
@@ -438,7 +458,8 @@ export class SemanticCollector {
       throw new SemanticResolutionError("STALE_SNAPSHOT", "page changed after the target was observed");
     }
     const element = this.refToElement.get(ref);
-    const node = snapshot.nodes.find((candidate) => candidate.ref === ref);
+    // Long pages are cut off in the answer, but a control past the cut is still there.
+    const node = snapshot.nodes.find((candidate) => candidate.ref === ref) ?? this.leases.get(ref)?.node;
     if (!element || !node) {
       throw new SemanticResolutionError("REF_NOT_FOUND", "semantic target is no longer present");
     }

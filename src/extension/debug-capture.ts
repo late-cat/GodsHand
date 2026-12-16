@@ -44,6 +44,9 @@ interface TabCapture {
   finished: string[];
   scripts: Map<string, string>;
   lastDocumentRequest?: string;
+  mainFrame?: string;
+  /** The page being loaded in place of this one. */
+  leaving?: { id: string; at: number };
   waiters: Set<() => void>;
   dialog?: { type: string; message: string };
   site: string;
@@ -158,10 +161,9 @@ export class DebugCapture {
       const tab = this.tabs.get(tabId);
       const last = tab?.traffic ?? 0;
       // Silence while a question is still unanswered is not the end of it.
-      const open = [...tab?.requests.values() ?? []].filter((request) => request.startedAt >= since && !isAdHost(request.url));
-      const unanswered = open.some(({ type }) => ["Fetch", "XHR", "Document"].includes(type ?? ""));
       // A link was followed: what the agent wants to see is the next page, not this one.
-      const leaving = open.some(({ type }) => type === "Document");
+      const leaving = (tab?.leaving?.at ?? 0) >= since;
+      const unanswered = leaving || [...tab?.requests.values() ?? []].some((request) => request.startedAt >= since && ["Fetch", "XHR"].includes(request.type ?? "") && !isAdHost(request.url));
       if (last < since || Date.now() >= end + (leaving ? 5_000 : 0) || (!unanswered && Date.now() - last > 300)) return;
       await new Promise((resolve) => setTimeout(resolve, 60));
     }
@@ -180,6 +182,9 @@ export class DebugCapture {
       try {
         await this.transport.send(tabId, "Network.enable", { maxPostDataSize: 16_384 });
         await this.transport.send(tabId, "Page.enable");
+        const tree = record(await this.transport.send(tabId, "Page.getFrameTree"));
+        const mainFrame = text(record(record(tree.frameTree).frame).id);
+        if (mainFrame !== undefined) this.tabs.get(tabId)!.mainFrame = mainFrame;
         await this.transport.send(tabId, "Runtime.enable");
         await this.transport.send(tabId, "Log.enable");
       } catch (error) {
@@ -344,6 +349,7 @@ export class DebugCapture {
   }
 
   private onNewDocument(tab: TabCapture): void {
+    delete tab.leaving;
     tab.load += 1;
     const document = tab.lastDocumentRequest === undefined ? undefined : tab.requests.get(tab.lastDocumentRequest);
     tab.requests.clear();
@@ -357,6 +363,8 @@ export class DebugCapture {
     const url = String(request.url ?? "");
     if (!/^(https?|wss?):/.test(url)) return;
     if (params.type === "Document") tab.lastDocumentRequest = id;
+    // Adverts load pages too, in frames of their own.
+    if (params.type === "Document" && params.frameId === tab.mainFrame) tab.leaving = { id, at: Date.now() };
     const startedBy = frames(record(params.initiator).stack);
     const sentFields = fieldNames(request.postData);
     tab.requests.set(id, {
@@ -378,6 +386,7 @@ export class DebugCapture {
   }
 
   private onFailed(tab: TabCapture, params: Json): void {
+    if (tab.leaving?.id === String(params.requestId)) delete tab.leaving;
     const id = String(params.requestId);
     const request = tab.requests.get(id);
     tab.requests.delete(id);
@@ -390,6 +399,7 @@ export class DebugCapture {
   }
 
   private async onFinished(tabId: number, tab: TabCapture, params: Json): Promise<void> {
+    if (tab.leaving?.id === String(params.requestId)) delete tab.leaving;
     const id = String(params.requestId);
     const request = tab.requests.get(id);
     if (!request) return;

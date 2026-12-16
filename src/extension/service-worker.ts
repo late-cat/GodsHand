@@ -156,18 +156,23 @@ const computer = new ComputerTool({
   },
   openedTabs: (tabId, since) => adoptOpenedTabs(tabId, since),
   noteLink: async (tabId, at, context) => {
+    lastClick.set(tabId, Date.now());
     const { href, newTab } = await scheduleAgentRequest(await currentAgent(tabId, 0, context), "link_at", at, context) as { href: string | null; newTab?: boolean };
     if (href) clickedLinks.set(tabId, { href, newTab: newTab === true }); else clickedLinks.delete(tabId);
   },
-  quiet: (tabId, since) => debugCapture.quiet(tabId, since),
+  scrollSpot: async (tabId, sideways, at, context) => await scheduleAgentRequest(await currentAgent(tabId, 0, context), "scroll_spot", { sideways, ...at }, context) as { x: number; y: number },
+  scrollOutcome: async (tabId, context) => scheduleAgentRequest(await currentAgent(tabId, 0, context), "scroll_outcome", {}, context),
+  quiet: (tabId, since, limitMs) => debugCapture.quiet(tabId, since, limitMs),
   describe: async (tabId, context) => {
     const tab = await chrome.tabs.get(tabId);
     const agent = await currentAgent(tabId, 0, context);
-    const [focus, problems] = await Promise.all([
+    const [focus, problems, opened] = await Promise.all([
       scheduleAgentRequest(agent, "focus_info", {}, context), scheduleAgentRequest(agent, "page_problems", {}, context),
-    ]) as unknown as [{ kind: string; name: string }, { visibleErrors: Array<{ text: string }> }];
+      scheduleAgentRequest(agent, "opened", {}, context).catch(() => ({})),
+    ]) as unknown as [{ kind: string; name: string }, { visibleErrors: Array<{ text: string }> }, Record<string, unknown>];
     return {
       title: (tab.title ?? "").slice(0, 120), url: redactUrl(tab.url ?? ""),
+      ...opened,
       ...(focus.name ? { cursorIn: focus.name } : {}),
       ...(problems.visibleErrors.length ? { messages: problems.visibleErrors.slice(0, 4).map(({ text }) => text.slice(0, 160)) } : {}),
     };
@@ -1036,7 +1041,14 @@ async function resolveTarget(tabId: number, request: Phase5Payloads["computer"],
   if (!best) throw Object.assign(new Error(`Nothing named "${request.target}" is on the page for ${request.action}. ${await similarNames(tabId, wanted, kind, context)}`), { code: "TARGET_NOT_FOUND", inputMayHaveBeenDispatched: false });
   if (next && order(best, next) === 0) {
     const same = candidates.filter((candidate) => order(best, candidate) === 0).slice(0, 4);
-    throw Object.assign(new Error(`${same.length} matches. Add within with words next to the right one, or use a ref: ${same.map(({ frameId, node }) => `${frameId ? `f${frameId}/` : ""}${node.ref} (${node.role} ${node.name.slice(0, 30)})`).join(", ")}`), { code: "AMBIGUOUS_TARGET", inputMayHaveBeenDispatched: false });
+    const { width = 1_200, height = 800 } = await chrome.tabs.get(tabId);
+    const third = (value: number, size: number, words: [string, string, string]): string => words[value < size / 3 ? 0 : value < size * 2 / 3 ? 1 : 2];
+    // Names are the same, so what tells them apart is where they are.
+    const where = ({ x, y, width: w, height: h }: { x: number; y: number; width: number; height: number }): string => {
+      const [across, down] = [x + w / 2, y + h / 2];
+      return down < 0 ? "above the view" : down > height ? "below the view" : `${third(down, height, ["top", "middle", "bottom"])} ${third(across, width, ["left", "centre", "right"])} at ${Math.round(across)},${Math.round(down)}`;
+    };
+    throw Object.assign(new Error(`${same.length} matches. Use the ref of the right one, or add within with words next to it: ${same.map(({ frameId, node }) => `${frameId ? `f${frameId}/` : ""}${node.ref} ${node.role} ${node.name.slice(0, 20)} (${frameId ? "embedded" : where(node.rect!)})`).join(", ")}`), { code: "AMBIGUOUS_TARGET", inputMayHaveBeenDispatched: false });
   }
   return { agent: await currentAgent(tabId, best.frameId, context), node: best.node };
 }
@@ -1070,7 +1082,22 @@ async function steadyFrameOffset(agent: AgentConnection, context: RequestContext
   return at;
 }
 
+const lastClick = new Map<number, number>();
+const LATE = ["TARGET_NOT_FOUND", "NOT_ACTIONABLE", "TARGET_OCCLUDED", "STALE_SNAPSHOT", "REF_NOT_FOUND"];
+
+/** Menus slide in, so right after a click something missing or in motion may only be late. */
 async function locateTarget(tabId: number, request: Phase5Payloads["computer"], kind: "click" | "fill", context: RequestContext): Promise<{ x: number; y: number; name: string }> {
+  const until = (lastClick.get(tabId) ?? 0) + 1_800;
+  for (;;) {
+    try { return await locateNow(tabId, request, kind, context); }
+    catch (error) {
+      if (!LATE.includes(errorCode(error)) || Date.now() >= until) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+  }
+}
+
+async function locateNow(tabId: number, request: Phase5Payloads["computer"], kind: "click" | "fill", context: RequestContext): Promise<{ x: number; y: number; name: string }> {
   let found: Awaited<ReturnType<typeof resolveTarget>>;
   try { found = await resolveTarget(tabId, request, kind, context); }
   catch (error) {
@@ -1709,6 +1736,7 @@ chrome.action.onClicked.addListener((tab) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   void inputRunner.cancelTab(tabId, "TAB_CLOSED").catch(() => undefined);
   closeAgentsForTab(tabId);
+  lastClick.delete(tabId);
   computer.forget(tabId);
   documentVersions.delete(tabId);
   navigatingTabs.delete(tabId);

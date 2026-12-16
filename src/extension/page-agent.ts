@@ -3,6 +3,7 @@ import { OperationDeadline } from "../deadline.js";
 import { findPianoKeys, pressedKeys } from "../observation/piano.js";
 import { editorText, insertContent, lostFormatting, offerEditor, prepareEditor, readText } from "../observation/write.js";
 import { inspectElement, readPerformance, readStorage } from "../observation/inspect.js";
+import { PopupWatch } from "../observation/popups.js";
 import { readPageProblems } from "../observation/problems.js";
 import type {
   ActionRequest,
@@ -205,15 +206,20 @@ function allElements(root: Document | ShadowRoot = document): Element[] {
   return [...root.querySelectorAll("*")].flatMap((element) => (element.shadowRoot ? [element, ...allElements(element.shadowRoot)] : [element]));
 }
 
+const popups = new PopupWatch();
+
 /** For words that are not a control, such as a menu title that reacts to hovering. */
 function findText(wanted: string): { x: number; y: number; name: string } | undefined {
   const needle = wanted.trim().toLowerCase();
-  const matches = allElements().filter((element) => {
+  const saying = (test: (words: string) => boolean): Element[] => allElements().filter((element) => {
     if (["SCRIPT", "STYLE", "NOSCRIPT", "OPTION", "TITLE"].includes(element.tagName)) return false;
-    return [...element.childNodes].some((node) => node.nodeType === 3 && node.textContent!.trim().toLowerCase() === needle);
+    return [...element.childNodes].some((node) => node.nodeType === 3 && test(node.textContent!.replace(/\s+/g, " ").trim().toLowerCase()));
   }).filter((element) => element.getClientRects().length > 0 && getComputedStyle(element).visibility !== "hidden");
+  let matches = saying((words) => words === needle);
+  // Part of a sentence is enough to find a passage again, when it is too long to be a coincidence.
+  if (matches.length === 0 && needle.length >= 20) matches = saying((words) => words.includes(needle)).slice(0, 1);
   if (matches.length !== 1) return undefined;
-  matches[0]!.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  bringIntoView(matches[0]!);
   const { x, y } = nativePointForElement(matches[0]!);
   return { x, y, name: wanted };
 }
@@ -227,6 +233,17 @@ function focusedControl(): { kind: "editable" | "frame" | "button" | "none"; nam
   if (["IFRAME", "FRAME"].includes(element.tagName)) return { kind: "frame", name };
   if (isEditableElement(element)) return { kind: "editable", name };
   return element.matches("button, a[href], summary, input, [role=button], [role=link], [role=menuitem], [role=tab], [role=checkbox], [role=switch]") ? { kind: "button", name } : { kind: "none", name };
+}
+
+/** Moving a page that already shows the control would push an open menu out of reach. */
+function bringIntoView(element: Element): void {
+  const { top, left, bottom, right } = element.getBoundingClientRect();
+  // Inside a frame this cannot see whether the frame itself is on screen.
+  if (window === window.top && top >= 0 && left >= 0 && bottom <= innerHeight && right <= innerWidth) {
+    const { local } = nativePointForElement(element);
+    if (hitTestMatches(element, local.x, local.y)) return;
+  }
+  element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
 }
 
 function hitTestMatches(element: Element, x: number, y: number): boolean {
@@ -307,6 +324,64 @@ function scrollContainerFor(element: Element | null, horizontal: boolean): Eleme
     }
   }
   return document.scrollingElement;
+}
+
+let scrolling: { area: Element; from: number; sideways: boolean } | undefined;
+const position = (area: Element, sideways: boolean): number => Math.round(sideways ? area.scrollLeft : area.scrollTop);
+
+/**
+ * Where to turn the wheel. With no point given, that is the part of the page a person
+ * would mean: what fills the middle, not a menu at the side that also scrolls.
+ */
+function scrollSpot(sideways: boolean, given?: { x: number; y: number }): { x: number; y: number } {
+  const under = (x: number, y: number): Element | null => { const hit = deepElementFromPoint(x, y); return hit && scrollContainerFor(hit, sideways); };
+  if (given) {
+    const area = under(given.x, given.y);
+    scrolling = area ? { area, from: position(area, sideways), sideways } : undefined;
+    return given;
+  }
+  const range = (area: Element): number => (sideways ? area.scrollWidth - area.clientWidth : area.scrollHeight - area.clientHeight);
+  const votes = new Map<Element, Array<{ x: number; y: number }>>();
+  // The middle first, then outwards. Frames and canvases would take the wheel for themselves.
+  for (const [across, down] of [[.5, .5], [.5, .35], [.5, .65], [.4, .5], [.6, .5], [.35, .75], [.65, .75], [.5, .85], [.3, .3], [.7, .3]] as const) {
+    const point = { x: Math.round(innerWidth * across), y: Math.round(innerHeight * down) };
+    const hit = deepElementFromPoint(point.x, point.y);
+    const area = hit && scrollContainerFor(hit, sideways);
+    if (!area || range(area) < 2 || hit.matches("iframe, canvas, object, embed")) continue;
+    votes.set(area, [...votes.get(area) ?? [], point]);
+  }
+  const [area, points] = [...votes].sort((a, b) => b[1].length - a[1].length)[0] ?? [document.scrollingElement ?? document.documentElement, [{ x: Math.round(innerWidth / 2), y: Math.round(innerHeight / 2) }]];
+  scrolling = { area, from: position(area, sideways), sideways };
+  return points[0]!;
+}
+
+function deepElementFromPoint(x: number, y: number): Element | null {
+  let hit = document.elementFromPoint(x, y);
+  while (hit?.shadowRoot) {
+    const inner = hit.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  return hit;
+}
+
+/** What the wheel did. "ok" with nothing moved would send an agent round in circles. */
+async function scrollOutcome(): Promise<Record<string, unknown>> {
+  if (!scrolling?.area.isConnected) return {};
+  const { area, from, sideways } = scrolling;
+  let now = position(area, sideways);
+  for (let attempt = 0, steady = 0; attempt < 12 && steady < 2; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const next = position(area, sideways);
+    steady = next === now ? steady + 1 : 0;
+    now = next;
+  }
+  const range = (): number => Math.max(0, sideways ? area.scrollWidth - area.clientWidth : area.scrollHeight - area.clientHeight);
+  let last = range();
+  // Feeds load more once their end comes near. Calling that the end would make an agent stop too soon.
+  for (const until = Date.now() + 1_600, reached = last; now > from && now >= last - 2 && last === reached && Date.now() < until; last = range()) await new Promise((resolve) => setTimeout(resolve, 60));
+  return { moved: now - from, ...(now <= 1 ? { at: "start" } : now >= last - 2 ? { at: "end" } : { at: `${Math.round(now / last * 100)}%` }),
+    ...(now === from ? { note: "Nothing moved. This part cannot scroll further that way. To scroll another part, give a coordinate or target inside it" } : {}) };
 }
 
 function toAgentError(error: unknown): AgentErrorResponse["error"] {
@@ -414,6 +489,14 @@ class PageAgentRuntime {
     switch (request.method) {
       case "find_text":
         return { match: isRecord(request.payload) && typeof request.payload.text === "string" ? findText(request.payload.text) ?? null : null };
+      case "scroll_spot": {
+        const { sideways, x, y } = isRecord(request.payload) ? request.payload : {};
+        return { ...scrollSpot(sideways === true, typeof x === "number" && typeof y === "number" ? { x, y } : undefined) };
+      }
+      case "scroll_outcome":
+        return scrollOutcome();
+      case "opened":
+        return { ...await popups.opened() };
       case "focus_info":
         return focusedControl();
       case "frame_offset": {
@@ -452,6 +535,7 @@ class PageAgentRuntime {
       }
       case "link_at": {
         const at = isRecord(request.payload) ? document.elementFromPoint(Number(request.payload.x), Number(request.payload.y)) : null;
+        popups.mark(at);
         const link = at?.closest<HTMLAnchorElement>("a[href]");
         return { href: link?.href ?? null, newTab: link?.target === "_blank" };
       }
@@ -565,10 +649,27 @@ class PageAgentRuntime {
     };
   }
 
+/**
+   * A ref from an earlier answer still means the same control if its role and name are the
+   * same, even when a menu opened or a counter moved since. A control that now says
+   * something else is refused: lists reuse their rows.
+   */
+  private resolveAgain(request: { ref: string; snapshotId?: string | undefined; revision?: number | undefined }): ReturnType<SemanticCollector["resolve"]> {
+    try { return this.collector.resolve(request.ref, request.snapshotId, request.revision); }
+    catch (error) {
+      if (!(error instanceof SemanticResolutionError) || !["STALE_SNAPSHOT", "REF_NOT_FOUND"].includes(error.code) || request.snapshotId !== undefined || request.revision !== undefined) throw error;
+      const before = this.collector.known(request.ref);
+      this.collector.markDirty();
+      this.collector.observe({ includeOffscreen: true, limit: 500 });
+      if (before === undefined || this.collector.known(request.ref) !== before) throw new SemanticResolutionError("STALE_SNAPSHOT", "The page changed and this ref no longer means the same thing. Use the visible name, or page_read for new refs");
+      return this.collector.resolve(request.ref);
+    }
+  }
+
   private async prepareAction(payload: unknown): Promise<Record<string, unknown>> {
     const request = parseAction(payload);
     await settleDom();
-    const resolved = this.collector.resolve(request.ref, request.snapshotId, request.revision);
+    const resolved = this.resolveAgain(request);
     const beforeRevision = resolved.snapshot.revision;
     if (request.kind === "fill") {
       if (request.value === undefined) throw new AgentInputError("INVALID_ACTION", "fill requires value");
@@ -579,7 +680,7 @@ class PageAgentRuntime {
       return { action: { status: "prepared", actionId: request.actionId, kind: request.kind, ref: request.ref, execution: "logical", beforeRevision, afterRevision: beforeRevision } satisfies ActionResult };
     }
 
-    resolved.element.scrollIntoView({ block: "center", inline: "center", behavior: "auto" });
+    bringIntoView(resolved.element);
     if (resolved.element instanceof HTMLElement) {
       resolved.element.focus({ preventScroll: true });
     }

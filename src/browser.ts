@@ -11,12 +11,13 @@ export async function chromeIsRunning(os = platform()): Promise<boolean> {
 }
 
 let lastOpened = 0;
-/** Starts Chrome for a request that needs it. True if it was closed and is now starting. */
+/** Gets Chrome on screen for a request that cannot reach the extension. True if that was worth trying. */
 export async function openChrome(): Promise<boolean> {
-  // A user who closes Chrome right after it opened does not want it back.
-  if (Date.now() - lastOpened < 60_000 || await chromeIsRunning()) return false;
-  lastOpened = Date.now();
   const os = platform();
+  // On a Mac, Chrome keeps running after its last window closes, but its extensions stop.
+  // Opening it again brings back a window, and only shows Chrome if it has one already.
+  if (Date.now() - lastOpened < 60_000 || (os !== "darwin" && await chromeIsRunning())) return false;
+  lastOpened = Date.now();
   if (os === "darwin") return await run("open", ["-a", "Google Chrome"]) !== undefined;
   if (os === "win32") return await run("cmd", ["/c", "start", "", "chrome"]) !== undefined;
   return new Promise((resolve) => {

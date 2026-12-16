@@ -39,3 +39,16 @@ it("explains itself when an older server that cannot step aside is in charge", a
   await newer.health();
   await expect(newer.requestExtension("computer", { action: "something new" } as never)).rejects.toMatchObject({ code: "OLDER_SERVER_RUNNING" });
 });
+
+it("opens the browser itself when an older server in charge cannot", async () => {
+  const ancient = start();
+  await until(() => ancient.role === "owner");
+  let asked = 0;
+  const newer = new SharedBridge({ port, allowedOrigins: ["chrome-extension://abcdefghijklmnopabcdefghijklmnop"], peerSecret: "a".repeat(64), logger: { info: () => undefined, warn: () => undefined }, version: "0.3.1", extensionWaitMs: 600, openBrowser: async () => { asked += 1; return true; } });
+  open.push(newer);
+  newer.start();
+  await until(() => newer.role === "peer");
+  await newer.health();
+  await expect(newer.requestExtension("tabs_list", {})).rejects.toMatchObject({ code: "EXTENSION_NOT_CONNECTED" });
+  expect(asked).toBe(1);
+});

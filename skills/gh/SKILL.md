@@ -32,6 +32,20 @@ Use the `gods-hand` MCP tools in their Chrome. Do not use another browser tool. 
 {"steps": [{"action": "fill", "target": "Email", "text": "a@b.c"}, {"action": "select", "target": "Country", "text": "India"}, {"action": "left_click", "target": "Continue"}]}
 ```
 
+A click that opens a menu or dialog answers with its choices as `menuOpened`: pick from that, without a screenshot. When you know the way through a menu, send it in one call, for example the quality of a YouTube video:
+
+```json
+{"steps": [{"action": "left_click", "target": "Settings"}, {"action": "left_click", "target": "Quality"}, {"action": "left_click", "target": "720p"}]}
+```
+
+**Find something in a feed, results, comments or a long page:** one `page_explore` call. It reads while it scrolls, stops when it has enough, and puts the first match on screen.
+
+```json
+{"lookFor": ["AI", "LLM", "ChatGPT", "machine learning"], "count": 5}
+```
+
+**Scroll by hand:** `{"action": "scroll", "scroll_amount": 8}` moves about one screen and says `moved` and where it is now; at `"end"` there is no more. Use `page_read` after scrolling to read what is in view. `{"action": "scroll", "target": "Comments"}` goes straight to something by name.
+
 On pages with many similar items, such as YouTube, shops and lists, add `within` with words next to the right one: `{"action": "left_click", "target": "Play", "within": "Sorry"}`. If a name is not found, the answer lists similar names: use one of those. Take a screenshot and use coordinates only for things without a name, such as canvases, games and maps. 
 
 **Play music** on an on-screen piano: one `page_play` call. Write the notes; it finds the keys itself.

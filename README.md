@@ -8,7 +8,7 @@ Lets the AI agent in any code editor that supports MCP open, see, debug and use 
 
 For the first, the agent gets the console errors, the failed request and what the server answered, finds the cause in your code and fixes it. No screenshots to paste.
 
-You turn it on once. The agent then opens and switches tabs by itself, and starts Chrome if it is closed. The guide in the extension covers each editor, example requests, updating and fixing problems.
+You turn it on once. The agent then opens and switches tabs by itself, and opens Chrome if it has no window. The guide in the extension covers each editor, example requests, updating and fixing problems.
 
 ## Set up
 
@@ -49,6 +49,7 @@ Quit your editor and open it again. Each start gets the newest server from npm. 
 | `page_inspect` | Why a control misbehaves: what covers or disables it, its handlers, and its React, Vue or Svelte component |
 | `page_computer` | Screenshot, click, fill, type, keys, scroll, drag, play timed notes, open and close tabs, navigate, dialogs. Takes a visible name, a ref or a coordinate |
 | `page_steps` | Up to 60 of those actions in one call. Stops at the first failure |
+| `page_explore` | Reads a feed or long page while scrolling, finds posts on a topic and puts the first on screen |
 | `page_write` | Writes formatted text into Google Docs and other web editors, or replaces what is there |
 | `page_play` | Finds an on-screen piano and plays a tune on it |
 | `page_read` | The page's text and controls, in a compact form |

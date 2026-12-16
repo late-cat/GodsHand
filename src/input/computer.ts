@@ -20,7 +20,7 @@ export const computerSchema = z.object({
   region: z.array(z.number().finite().min(0).max(32_768)).length(4).optional().describe("[x0, y0, x1, y1] to enlarge with zoom"),
   text: z.string().max(20_000).optional().describe("Text for type; the new value for fill; the option for select; keys for key/hold_key, e.g. \"cmd+a\" or \"Tab Tab Enter\"; held modifiers for clicks and scroll, e.g. \"shift\"; reply for accept_dialog"),
   scroll_direction: z.enum(["up", "down", "left", "right"]).optional(),
-  scroll_amount: z.number().int().min(1).max(50).optional().describe("Wheel ticks, default 3"),
+  scroll_amount: z.number().int().min(1).max(50).optional().describe("Wheel ticks, default 3; about 8 is one screen"),
   duration: z.number().min(0).max(30).optional().describe("Seconds, for wait and hold_key (hold_key at most 10)"),
   url: z.string().max(2_048).optional().describe("For navigate and open_tab"),
   notes: z.array(z.object({

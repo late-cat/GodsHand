@@ -16,7 +16,10 @@ export interface ComputerHost {
   locate(tabId: number, request: ComputerRequest, kind: "click" | "fill", context: RequestContext): Promise<{ x: number; y: number; name: string }>;
   select(tabId: number, request: ComputerRequest, context: RequestContext): Promise<string>;
   /** Waits for the page to finish talking to its server about what just happened. */
-  quiet(tabId: number, since: number): Promise<void>;
+  quiet(tabId: number, since: number, limitMs?: number): Promise<void>;
+  /** Where to turn the wheel to move the main part of the page, or the part at a point. */
+  scrollSpot(tabId: number, sideways: boolean, at: { x: number; y: number } | undefined, context: RequestContext): Promise<{ x: number; y: number }>;
+  scrollOutcome(tabId: number, context: RequestContext): Promise<Record<string, unknown>>;
   /** What a person would notice after an action, in words. */
   describe(tabId: number, context: RequestContext): Promise<Record<string, unknown>>;
   /** Tabs opened by the action that just ran, now usable. */
@@ -177,10 +180,14 @@ export class ComputerTool {
         return true;
       }
       case "scroll": {
-        const at = request.coordinate || this.pointers.has(tabId) ? point() : { x: 200, y: 200 };
+        const named = request.target !== undefined || request.ref !== undefined;
+        // Naming something without a direction means: bring it into view, which finding it has done.
+        if (named && request.scroll_direction === undefined) return true;
+        const given = request.coordinate || named ? point() : undefined;
+        const at = await this.host.scrollSpot(tabId, ["left", "right"].includes(request.scroll_direction ?? "down"), given, context).catch(() => given ?? { x: 400, y: 400 });
         const distance = (request.scroll_amount ?? 3) * WHEEL_TICK_PX * (["up", "left"].includes(request.scroll_direction ?? "down") ? -1 : 1);
         const sideways = request.scroll_direction === "left" || request.scroll_direction === "right";
-        await controller.scrollWheel(tabId, at.x, at.y, sideways ? distance : 0, sideways ? 0 : distance, { ...options, modifiers: parseModifiers(request.text) });
+        await controller.scrollSmoothly(tabId, at.x, at.y, sideways ? distance : 0, sideways ? 0 : distance, { ...options, modifiers: parseModifiers(request.text) });
         return true;
       }
       case "type": {
@@ -220,12 +227,14 @@ export class ComputerTool {
     // Some editors make the model spend a whole turn opening each picture, so one is
     // sent only where words cannot stand in for it: work by coordinate, and scrolling.
     const picture = request.screenshot ?? (showByDefault && (request.coordinate !== undefined || request.action === "scroll"));
-    if (!picture && request.screenshot === false) return result;
+    if (!picture && request.screenshot === false && request.action !== "scroll") return result;
     const actedAt = this.acted.get(tabId) ?? Date.now() - 50;
     await sleep(SETTLE_MS);
-    if (!this.host.dialog(tabId)) await this.host.quiet(tabId, actedAt);
+    if (!this.host.dialog(tabId)) await this.host.quiet(tabId, actedAt, request.action === "scroll" ? 900 : undefined);
     const dialog = this.host.dialog(tabId);
     if (dialog) return { ...result, openDialog: dialog, next: "Use accept_dialog or dismiss_dialog" };
+    if (request.action === "scroll") Object.assign(result, await this.host.scrollOutcome(tabId, context).catch(() => ({})));
+    if (!picture && request.screenshot === false) return result;
     if (!picture) return { ...result, now: await this.host.describe(tabId, context).catch(() => ({})) };
     // The action already happened, so a failed picture must not look like a failed action.
     try { return { ...result, ...await this.look(tabId, context) }; }

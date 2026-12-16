@@ -361,12 +361,35 @@ export class DebuggerController {
   public async scrollWheel(tabId: number, x: number, y: number, deltaX: number, deltaY: number, options: MouseInputOptions = {}): Promise<void> {
     this.validateEvent({ type: "wheel", atMs: 0, x, y, deltaX, deltaY, ...(options.modifiers === undefined ? {} : { modifiers: options.modifiers }) });
     await this.inputOperation(tabId, "cdp.wheel", options, async (op) => {
-      const state = this.state(op);
-      state.x = x; state.y = y;
-      await this.sendInput(op, "Input.dispatchMouseEvent", {
-        type: "mouseWheel", x, y, deltaX, deltaY, buttons: this.buttons(state),
-        modifiers: this.modifiers(state, options.modifiers), pointerType: "mouse",
-      }, "cdp.wheel.dispatch");
+      await this.wheel(op, x, y, deltaX, deltaY, options);
+    });
+  }
+
+  private async wheel(op: InputOperation, x: number, y: number, deltaX: number, deltaY: number, options: MouseInputOptions): Promise<void> {
+    const state = this.state(op);
+    state.x = x; state.y = y;
+    await this.sendInput(op, "Input.dispatchMouseEvent", {
+      type: "mouseWheel", x, y, deltaX, deltaY, buttons: this.buttons(state),
+      modifiers: this.modifiers(state, options.modifiers), pointerType: "mouse",
+    }, "cdp.wheel.dispatch");
+  }
+
+  /** Glides like a hand on a wheel: quick at first, then slowing down. */
+  public async scrollSmoothly(tabId: number, x: number, y: number, deltaX: number, deltaY: number, options: MouseInputOptions = {}): Promise<void> {
+    this.validateEvent({ type: "wheel", atMs: 0, x, y, deltaX, deltaY, ...(options.modifiers === undefined ? {} : { modifiers: options.modifiers }) });
+    await this.inputOperation(tabId, "cdp.wheel", options, async (op) => {
+      const distance = Math.max(Math.abs(deltaX), Math.abs(deltaY));
+      const duration = Math.min(650, 160 + distance * 0.35);
+      const began = performance.now();
+      let done = 0;
+      while (done < 1) {
+        // Driven by the clock, so a slow page gets fewer, larger steps and not a longer wait.
+        const time = Math.min(1, (performance.now() - began + 16) / duration);
+        const next = time === 1 ? 1 : 1 - (1 - time) ** 2;
+        await this.wheel(op, x, y, deltaX * (next - done), deltaY * (next - done), options);
+        done = next;
+        if (done < 1) await waitUntil(performance.now() + 14, op, "cdp.wheel.glide");
+      }
     });
   }
 

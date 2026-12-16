@@ -204,9 +204,87 @@ export async function readText(): Promise<{ text: string; document: boolean; are
   return { ...await wholeText(), area: innerWidth * innerHeight };
 }
 
+const ASIDE = "nav, aside, [role=navigation], [role=banner], [role=complementary], [role=contentinfo]";
+
+/** True once the main part of the page has been scrolled away from its start. */
+function scrolledAway(): boolean {
+  let element = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+  for (; element; element = element.parentElement) if (element.scrollTop > 150 && element.scrollHeight > element.clientHeight) return true;
+  return scrollY > 150;
+}
+
+/**
+ * The post, result or comment an element belongs to: the largest box that is one of
+ * several stacked alike and is not taller than a few screens.
+ */
+function cardFinder(): (element: Element) => Element | undefined {
+  const cache = new Map<Element, Element | undefined>();
+  const stacked = (element: Element): boolean => {
+    const { left, width, height } = element.getBoundingClientRect();
+    if (width < 200 || height < 40 || height > innerHeight * 3) return false;
+    let alike = 0;
+    for (const other of element.parentElement?.children ?? []) {
+      const box = other.getBoundingClientRect();
+      if (other.tagName === element.tagName && box.height >= 40 && Math.abs(box.left - left) < 8 && Math.abs(box.width - width) < 16) alike += 1;
+    }
+    return alike >= 3;
+  };
+  const find = (element: Element): Element | undefined => {
+    if (element === document.body || !element.parentElement) return undefined;
+    if (cache.has(element)) return cache.get(element);
+    const card = find(element.parentElement) ?? (element.matches("article, [role=article]") || stacked(element) ? element : undefined);
+    cache.set(element, card);
+    return card;
+  };
+  return find;
+}
+
+/** Stands between two posts in the text, so they can be told apart again. */
+export const CARD_BREAK = "-----";
+
+/**
+ * After scrolling, "read the page" means what is on screen and what follows. Starting
+ * at the top again would show an agent the first post of a feed however far it went.
+ */
+function textFromScreen(limit = 5_000): string {
+  const pinned = new Map<Element, boolean>();
+  const isPinned = (element: Element | null): boolean => {
+    if (!element || element === document.body) return false;
+    let known = pinned.get(element);
+    if (known === undefined) { known = element.matches(ASIDE) || ["fixed", "sticky"].includes(getComputedStyle(element).position) || isPinned(element.parentElement); pinned.set(element, known); }
+    return known;
+  };
+  const block = (element: Element): Element => { let at = element; while (at.parentElement && getComputedStyle(at).display.startsWith("inline")) at = at.parentElement; return at; };
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const range = document.createRange();
+  let text = "";
+  let last: Element | undefined;
+  const cardOf = cardFinder();
+  let card: Element | undefined;
+  while (text.length < limit && walker.nextNode()) {
+    const node = walker.currentNode;
+    const parent = node.parentElement;
+    if (!parent || !node.textContent?.trim() || ["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE"].includes(parent.tagName)) continue;
+    range.selectNodeContents(node);
+    const { bottom, width, height } = range.getBoundingClientRect();
+    const mine = cardOf(parent);
+    // A post that is still partly on screen is given whole.
+    if ((bottom <= 0 && !(mine && mine.getBoundingClientRect().bottom > 80)) || width <= 1 || height <= 1 || getComputedStyle(parent).visibility === "hidden" || isPinned(parent)) continue;
+    const here = block(parent);
+    if (mine !== card) { if (text) text += `\n${CARD_BREAK}\n`; card = mine; last = here; }
+    text += (here === last ? "" : "\n") + node.textContent;
+    last = here;
+  }
+  return text;
+}
+
 async function wholeText(): Promise<{ text: string; document: boolean }> {
   const tidy = (value: string): string => redactSecrets(value.replace(/[ \t\u00a0]+/g, " ").replace(/\s*\n\s*/g, "\n").trim());
   const doc = isGoogleDoc() ? await googleDocText() : undefined;
+  if (doc === undefined && document.body && scrolledAway()) {
+    const text = tidy(textFromScreen());
+    if (text.length > 40) return { text: `[From the top of the screen down]\n${text}`, document: false };
+  }
   return doc === undefined ? { text: tidy(document.body?.innerText ?? ""), document: false } : { text: tidy(doc), document: true };
 }
 

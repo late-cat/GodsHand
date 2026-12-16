@@ -68,10 +68,21 @@ window.struck=[];window.most=0;const down=new Map();const on=e=>{const k=e.targe
 const EDITORS = `<!doctype html><meta charset=utf-8><title>Editors</title><div role=grid><div role=gridcell aria-label="dark blue 2" id=cell style="width:20px;height:20px;background:#00f"></div></div><div role=gridcell aria-label="dark purple 1" style="width:20px;height:20px"></div>
 <div id=rich contenteditable aria-label="Article" style="width:600px;min-height:200px;border:1px solid"><p>Old words.</p></div><textarea id=plain aria-label="Notes" style="width:300px;height:60px">first</textarea>
 <script>window.hits=0;cell.onclick=()=>{hits+=1};window.pasted=[];if(location.search==="?own")rich.addEventListener("paste",e=>{e.preventDefault();pasted.push(e.clipboardData.getData("text/html"));rich.innerHTML+=e.clipboardData.getData("text/html")})</script>`;
+// A player menu like YouTube's: it slides in late, labels sit in columns, and a bar covers the top of the page.
+const PLAYER = `<!doctype html><meta charset=utf-8><title>Player</title><style>body{margin:0;height:3000px}header{position:fixed;top:0;left:0;right:0;height:50px;background:#ddd;z-index:9}#stage{position:relative;height:560px;background:#222}#gear{position:absolute;right:20px;bottom:10px}.panel{position:absolute;right:20px;bottom:50px;width:260px;background:#fff}[role^=menuitem]{display:table;width:100%;height:40px}[role^=menuitem] div{display:table-cell}</style>
+<header>Bar <ul role=menu aria-label="Site"><li role=menuitem>Home</li></ul></header><div id=stage><button id=gear aria-label=Settings aria-haspopup=true>S</button></div><script>
+window.quality="Auto";const close=()=>document.querySelector(".panel")?.remove();const show=(label,items)=>{close();setTimeout(()=>{const p=document.createElement("div");p.className="panel";p.setAttribute("role","menu");p.setAttribute("aria-label",label);for(const [html,run,checked] of items){const i=document.createElement("div");i.setAttribute("role",checked===undefined?"menuitem":"menuitemradio");if(checked!==undefined)i.setAttribute("aria-checked",checked);i.tabIndex=0;i.innerHTML=html;i.onclick=run;p.append(i)}stage.append(p)},450)};
+gear.onclick=()=>document.querySelector(".panel")?close():show("Settings",[["<div>Ambient mode</div>",close],["<div>Playback speed</div><div>Normal</div>",close],["<div>Quality</div><div>"+quality+"</div>",()=>show("Quality",["1080p","720p","480p","Auto"].map(q=>["<div>"+q+"</div>",()=>{quality=q;close()},q===quality]))]])</script>`;
+// Like a video site: a menu at the side scrolls on its own, and the feed loads more as it is read.
+const FEED = `<!doctype html><meta charset=utf-8><title>Feed</title><style>body{margin:0}#side{position:fixed;top:0;left:0;width:260px;bottom:0;overflow:auto;background:#eee}#side div{height:60px}main{margin-left:270px}article{height:160px;border:1px solid}</style><nav id=side></nav><main id=list></main><iframe src="/never" width=10 height=10></iframe><script>let q=0;setInterval(()=>fetch("/slow?"+(q++)),400);
+for(let i=0;i<40;i++)side.insertAdjacentHTML("beforeend","<div><a href=#>Menu "+i+"</a></div>");let n=0;const more=()=>{for(let i=0;i<10&&n<40;i++)list.insertAdjacentHTML("beforeend","<article><h3>Post "+(++n)+"</h3><p>"+(n===17||n===26?"Visiting an old lighthouse on the coast, part ":"Some ordinary words about the day, part ")+n+"</p><button>Like</button></article>")};more();let busy=false;
+addEventListener("scroll",()=>{if(!busy&&n<40&&scrollY+innerHeight>document.body.scrollHeight-300){busy=true;fetch("/slow").then(()=>{more();busy=false})}})</script>`;
 const site = createServer((request, response) => {
+  if (request.url === "/feed") { response.writeHead(200, { "content-type": "text/html" }); response.end(FEED); return; }
+  if (request.url === "/player") { response.writeHead(200, { "content-type": "text/html" }); response.end(PLAYER); return; }
   if (request.url === "/never") return; // An advert that never finishes loading.
   if (request.url.startsWith("/lab")) { response.writeHead(200, { "content-type": "text/html" }); response.end(request.url === "/lab" ? LAB : LAB_INSIDE); return; }
-  if (request.url === "/slow") { setTimeout(() => response.end("ok"), 700); return; }
+  if (request.url === "/slow" || request.url.startsWith("/slow?")) { setTimeout(() => response.end("ok"), 700); return; }
   if (request.url === "/slow-story") { setTimeout(() => { response.writeHead(200, { "content-type": "text/html" }); response.end("<title>Slow story</title><h1>It arrived</h1>"); }, 3_200); return; }
   if (request.url === "/busy") { response.writeHead(200, { "content-type": "text/html" }); response.end(BUSY); return; }
   if (request.url.startsWith("/keys")) { // A piano without any labels, then one labelled with MIDI numbers.
@@ -725,6 +736,52 @@ try {
     const clicked = await go("left_click", { target: "Slow story" });
     assert.match(clicked.now.url, /slow-story/, JSON.stringify(clicked.now));
     assert.equal((await agent.call("page_read")).title, "Slow story");
+  });
+  await check("goes through a sliding menu, and is told its choices after each click", async () => {
+    await go("navigate", { url: on("news.test", "/player") });
+    const first = await go("left_click", { target: "Settings" });
+    assert.deepEqual(first.now.menuOpened, { title: "Settings", options: ["Ambient mode", "Playback speed Normal", "Quality Auto"] }, JSON.stringify(first.now));
+    const second = await go("left_click", { target: "Quality" });
+    assert.deepEqual(second.now.menuOpened, { title: "Quality", options: ["1080p", "720p", "480p", "Auto (selected)"] }, JSON.stringify(second.now));
+    assert.equal((await go("left_click", { target: "720p" })).now.menuOpened, undefined);
+    const again = await agent.call("page_steps", { steps: [{ action: "left_click", target: "Settings" }, { action: "left_click", target: "Quality" }] });
+    assert.deepEqual(again.now.menuOpened.options, ["1080p", "720p (selected)", "480p", "Auto"], JSON.stringify(again));
+    const gear = (await agent.call("page_read")).controls.split("\n").find((line) => line.includes('"Settings"') && line.includes("button")).split(" ")[0];
+    await go("left_click", { ref: gear }); await sleep(600);
+    assert.equal((await go("left_click", { ref: gear })).now.menuOpened?.title, "Settings", "a ref survives its own menu opening");
+    const spot = (await tabs()).find(({ active }) => active).id;
+    assert.equal(await inPopup(`chrome.scripting.executeScript({ target: { tabId: ${spot} }, func: () => scrollY }).then(([{ result }]) => result)`), 0, "the page jumped");
+  });
+  await check("scrolls the feed and not the side menu, says when it ends, and goes to things by name", async () => {
+    await go("navigate", { url: on("news.test", "/feed") });
+    const feedTab = (await tabs()).find(({ active }) => active).id;
+    const inFeed = (code) => inPopup(`chrome.scripting.executeScript({ target: { tabId: ${feedTab} }, func: () => { ${code} } }).then(([{ result }]) => result)`);
+    await inFeed("window.path = []; addEventListener('scroll', () => path.push(scrollY));");
+    const started = Date.now();
+    const first = await go("scroll", { scroll_amount: 8 });
+    const path = await inFeed("return window.path");
+    assert.ok(path.length >= 8 && path.every((at, i) => i === 0 || at >= path[i - 1]), `jumped instead of gliding: ${path}`);
+    assert.ok(Date.now() - started < 2_600, `a page that keeps loading held the scroll up for ${Date.now() - started}ms`);
+    assert.ok(first.moved > 500 && /%$|end/.test(first.at), JSON.stringify({ ...first, picture: undefined }));
+    const { text } = await agent.call("page_read");
+    assert.ok(/Post 6\b/.test(text) && !/Post 2\b/.test(text) && !/Menu/.test(text), `reads what is on screen: ${text.slice(0, 200)}`);
+    let last; for (let i = 0; i < 15 && last?.moved !== 0; i += 1) last = await go("scroll", { scroll_amount: 12, screenshot: i % 2 === 0 });
+    assert.deepEqual([last.moved, last.at, /Nothing moved/.test(last.note)], [0, "end", true], JSON.stringify({ ...last, picture: undefined }));
+    assert.match((await agent.call("page_read")).text, /Post 40/, "the feed did not load to its end");
+    const menu = await go("scroll", { target: "Menu 3", scroll_direction: "down", scroll_amount: 5 });
+    assert.ok(menu.moved > 300 && menu.at !== "end", JSON.stringify({ ...menu, picture: undefined }));
+    await go("scroll", { target: "Menu 30" });
+    assert.match((await agent.call("page_read")).controls, /Menu 30/);
+  });
+  await check("finds posts by topic while it scrolls, and puts the first on screen", async () => {
+    await go("navigate", { url: on("news.test", "/feed") });
+    const started = Date.now();
+    const result = await agent.call("page_explore", { lookFor: ["lighthouse"], count: 2 });
+    assert.equal(result.found?.length, 2, JSON.stringify(result).slice(0, 600));
+    assert.ok(/Post 17/.test(result.found[0].text) && result.inView, JSON.stringify(result).slice(0, 600));
+    assert.match((await agent.call("page_read")).text.slice(0, 900), /lighthouse/);
+    console.log(`      read ${result.screens} screens in ${Date.now() - started}ms`);
+    assert.equal((await agent.call("page_explore", { lookFor: ["submarine"], screens: 3 })).found.length, 0);
   });
   await check("main switch: going to another site leaves the user's page alone", async () => {
     await agent.call("page_target_select", { tabId: mail });
