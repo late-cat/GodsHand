@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { dirname, join } from "node:path";
@@ -31,11 +32,35 @@ export function portableSkill(source: string): string {
     .replace("tell the user to run `/mcp`", "tell the user to check the editor's list of MCP servers and restart the editor");
 }
 
-function installSkill(folder: string, source: string): void {
+const fingerprint = (text: string): string => createHash("sha256").update(text).digest("hex");
+
+export function installSkill(folder: string, source: string): void {
   const file = join(folder, "gh", "SKILL.md");
   mkdirSync(dirname(file), { recursive: true });
   if (existsSync(file) && readFileSync(file, "utf8") !== source) copyFileSync(file, `${file}.before-gods-hand`);
   writeFileSync(file, source);
+  writeFileSync(join(dirname(file), ".installed"), fingerprint(source));
+}
+
+/** npm updates this server by itself, so it brings the /gh copies along, except any the user has edited. */
+export function refreshSkill(folder: string, source: string): boolean {
+  const file = join(folder, "gh", "SKILL.md");
+  try {
+    const current = readFileSync(file, "utf8");
+    if (current === source || readFileSync(join(dirname(file), ".installed"), "utf8") !== fingerprint(current)) return false;
+    writeFileSync(file, source);
+    writeFileSync(join(dirname(file), ".installed"), fingerprint(source));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function refreshSkills(skillDirectory: string, home = homedir()): void {
+  let skill: string;
+  try { skill = readFileSync(join(skillDirectory, "gh", "SKILL.md"), "utf8"); } catch { return; }
+  refreshSkill(join(home, ".claude", "skills"), skill);
+  for (const { skills } of editors(home)) if (skills) refreshSkill(skills, portableSkill(skill));
 }
 
 export function editors(home = homedir(), os = platform(), appData = process.env.APPDATA): Editor[] {
@@ -98,5 +123,5 @@ export async function setup(only: string | undefined, server: ServerCommand, ski
   }
   console.log(configured === 0
     ? `No supported editor found. Add this MCP server by hand: ${JSON.stringify({ "gods-hand": server })}`
-    : "\nNext:\n  1. Quit your editor completely and open it again.\n  2. In Chrome, click the GodsHand icon on a page and switch it on. The ring turns green.\n  3. Ask your editor: Use God's Hand to tell me what's on my open tab");
+    : "\nNext:\n  1. Quit your editor completely and open it again.\n  2. In Chrome, click the Gods Hand icon on a page and switch it on. The ring turns green.\n  3. Ask your editor: Use Gods Hand to tell me what's on my open tab");
 }

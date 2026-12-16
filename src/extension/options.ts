@@ -66,7 +66,7 @@ async function refresh(): Promise<void> {
   const count = view.tabs.length;
   document.body.dataset.access = view.connected ? "ready" : "waiting";
   element("summary").textContent = `${view.connected ? "Connected to your editor" : "No editor is connected"}. ${count === 0
-    ? "Click the GodsHand icon on a tab to switch it on." : `${count} ${count === 1 ? "tab is" : "tabs are"} switched on.`}`;
+    ? "Click the Gods Hand icon on a tab to switch it on." : `${count} ${count === 1 ? "tab is" : "tabs are"} switched on.`}`;
   element("tabs").replaceChildren(...view.tabs.map((tab) => row(tab.title, host(tab.url), "Switch off", () => ask("disable", tab.tabId))));
 
   const log = document.createElement("div");

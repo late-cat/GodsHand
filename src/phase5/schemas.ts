@@ -28,8 +28,20 @@ export const phase5Schemas = {
   }).strict(),
   page_reload: z.object({ tabId }).strict(),
   computer_access: z.object({}).strict(),
-  page_inspect: z.object({ tabId, target: z.string().min(1).max(256).optional(), ref: z.string().min(1).max(140).optional() }).strict(),
+  page_inspect: z.object({ tabId, target: z.string().min(1).max(256).optional(), within: z.string().min(1).max(200).optional(), ref: z.string().min(1).max(140).optional() }).strict(),
   computer: computerSchema,
+  play_tune: z.object({
+    tabId,
+    tune: z.string().min(1).max(12_000).describe("Notes in order: C4 is middle C, F#5 or Bb3 for black keys, :beats for length (default 1), [C4 E4 G4]:2 for a chord, - for a rest. Example: E5:0.5 D#5:0.5 E5:0.5 B4:0.5 [A3 E4 A4]:2"),
+    bass: z.string().min(1).max(12_000).optional().describe("A second part played at the same time, e.g. the left hand, in the same notation"),
+    bpm: z.number().min(30).max(400).optional().describe("Beats per minute, default 120"),
+  }).strict(),
+  write_page: z.object({
+    tabId,
+    content: z.string().min(1).max(60_000).describe("The whole piece as simple HTML, e.g. <h1 style=\"color:#0b5394\">Title</h1><p>Text with <b>bold</b></p><ul><li>Item</li></ul>. Markdown also works"),
+    where: z.enum(["end", "replace", "cursor"]).optional().describe("end (default) adds after what is there, replace clears the document first, cursor inserts at the cursor"),
+    target: z.string().min(1).max(256).optional().describe("Visible name of the field, only when the page has several editors"),
+  }).strict(),
   read_page: z.object({
     tabId,
     query: z.string().max(256).optional(),

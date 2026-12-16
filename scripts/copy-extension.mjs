@@ -1,12 +1,16 @@
-import { mkdir, copyFile, rm } from "node:fs/promises";
+import { cp, mkdir, copyFile, readFile, rm, writeFile } from "node:fs/promises";
 import { build } from "esbuild";
 
 await rm("dist/extension", { recursive: true, force: true });
 await mkdir("dist/extension", { recursive: true });
-await copyFile("extension/manifest.json", "dist/extension/manifest.json");
+const { version } = JSON.parse(await readFile("package.json", "utf8"));
+const manifest = JSON.parse(await readFile("extension/manifest.json", "utf8"));
+await writeFile("dist/extension/manifest.json", `${JSON.stringify({ ...manifest, version }, null, 2)}\n`);
 await copyFile("extension/options.html", "dist/extension/options.html");
 await copyFile("extension/theme.css", "dist/extension/theme.css");
 await copyFile("extension/session.html", "dist/extension/session.html");
+// The website and the guide that opens after installing are the same pages.
+await cp("docs", "dist/extension/guide", { recursive: true, filter: (path) => !path.endsWith(".nojekyll") && !path.endsWith(".DS_Store") });
 await copyFile("extension/icon48.png", "dist/extension/icon48.png");
 await copyFile("extension/icon128.png", "dist/extension/icon128.png");
 

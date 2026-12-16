@@ -3,9 +3,9 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { createMcpServer } from "./mcp.js";
+import { createMcpServer, VERSION } from "./mcp.js";
 import { localExtensionOrigins, parseAllowedOrigins } from "./security.js";
-import { npxCommand, setup } from "./setup.js";
+import { npxCommand, refreshSkills, setup } from "./setup.js";
 import { readPeerSecret, SharedBridge } from "./shared-bridge.js";
 
 const moduleDirectory = dirname(fileURLToPath(import.meta.url));
@@ -49,6 +49,7 @@ const bridge = new SharedBridge({
   allowedOrigins: trustedOrigins(),
   extensionWaitMs: EXTENSION_WAIT_MS,
   peerSecret: readPeerSecret(),
+  version: VERSION,
   logger: {
     info: (...args: unknown[]) => console.error(...args),
     warn: (...args: unknown[]) => console.error(...args),
@@ -88,6 +89,7 @@ process.stdin.once("close", () => requestShutdown("stdio closed"));
 stdioTransport.onclose = () => requestShutdown("MCP transport closed");
 
 try {
+  refreshSkills(join(moduleDirectory, "../skills"));
   // The port is settled in the background; tools explain themselves if it never is.
   bridge.start();
   await mcpServer.connect(stdioTransport);

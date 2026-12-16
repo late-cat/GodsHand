@@ -1,11 +1,11 @@
 /** What the toolbar icon promises: whether an editor can use the tab at this moment. */
 export type TabAccess = "ready" | "waiting" | "off";
 
-export const ACCESS_COLOR: Record<TabAccess, string> = { ready: "#22c55e", waiting: "#f59e0b", off: "#ef4444" };
+export const ACCESS_COLOR: Record<TabAccess, string> = { ready: "#2f9e5f", waiting: "#d48a1f", off: "#cf4238" };
 const TITLE: Record<TabAccess, string> = {
-  ready: "GodsHand is on: your editor can use this tab",
-  waiting: "GodsHand is on for this tab, but no editor is connected",
-  off: "GodsHand is off for this tab. Click to switch it on",
+  ready: "Gods Hand is on: your editor can use this tab",
+  waiting: "Gods Hand is on for this tab, but no editor is connected",
+  off: "Gods Hand is off for this tab. Click to switch it on",
 };
 const SIZES = [16, 32, 48];
 let logo: Promise<ImageBitmap> | undefined;

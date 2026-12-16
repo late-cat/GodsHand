@@ -15,8 +15,14 @@ export interface ComputerHost {
   /** Resolves a name or ref, scrolls it into view and returns its click point in page pixels. */
   locate(tabId: number, request: ComputerRequest, kind: "click" | "fill", context: RequestContext): Promise<{ x: number; y: number; name: string }>;
   select(tabId: number, request: ComputerRequest, context: RequestContext): Promise<string>;
+  /** Waits for the page to finish talking to its server about what just happened. */
+  quiet(tabId: number, since: number): Promise<void>;
+  /** What a person would notice after an action, in words. */
+  describe(tabId: number, context: RequestContext): Promise<Record<string, unknown>>;
   /** Tabs opened by the action that just ran, now usable. */
-  openedTabs(tabId: number): Promise<number[]>;
+  openedTabs(tabId: number, since: number): Promise<{ usable: number[]; ignored: string[] }>;
+  /** Remembers where the link under a click leads, to tell its page from a pop-up. */
+  noteLink(tabId: number, at: { x: number; y: number }, context: RequestContext): Promise<void>;
 }
 interface Frame { scale: number; width: number; height: number; pageWidth: number }
 const FRAMES_KEY = "screenshotFrames";
@@ -100,6 +106,7 @@ export class ComputerTool {
     }
     let showByDefault = true;
     const extra: Record<string, unknown> = {};
+    const began = Date.now();
     await this.host.exclusive(tabId, async () => {
       if (action === "select") { extra.target = await this.host.select(tabId, request, context); return; }
       if (request.target !== undefined || request.ref !== undefined) {
@@ -109,7 +116,8 @@ export class ComputerTool {
       }
       showByDefault = await this.input(tabId, request, options, context);
     });
-    const opened = await this.host.openedTabs(tabId);
+    const { usable: opened, ignored } = await this.host.openedTabs(tabId, began);
+    if (ignored.length > 0) extra.popupIgnored = `${ignored.join(", ")} opened in a new tab and was not followed, because it is not this site or the clicked link. If the task needs it, ask the user to switch that tab on`;
     if (opened.length > 0) extra.openedTab = { tabId: opened[0], note: "The page opened a new tab. It is now the selected tab" };
     return this.finish(opened[0] ?? tabId, request, extra, showByDefault, context);
   }
@@ -142,6 +150,7 @@ export class ComputerTool {
     };
     const click = async (button: InputMouseButton, count: number): Promise<boolean> => {
       const at = point();
+      await this.host.noteLink(tabId, at, context).catch(() => undefined);
       await controller.clickAt(tabId, at.x, at.y, { ...options, button, count, modifiers: parseModifiers(request.text) });
       return true;
     };
@@ -207,17 +216,23 @@ export class ComputerTool {
 
   private async finish(tabId: number, request: ComputerRequest, extra: Record<string, unknown>, showByDefault: boolean, context: RequestContext): Promise<Record<string, unknown>> {
     const result = { status: "ok", action: request.action, ...extra, tabId };
-    if (!(request.screenshot ?? showByDefault)) return result;
+    // Some editors make the model spend a whole turn opening each picture, so one is
+    // sent only where words cannot stand in for it: work by coordinate, and scrolling.
+    const picture = request.screenshot ?? (showByDefault && (request.coordinate !== undefined || request.action === "scroll"));
+    if (!picture && request.screenshot === false) return result;
+    const actedAt = Date.now() - 50;
     await sleep(SETTLE_MS);
+    if (!this.host.dialog(tabId)) await this.host.quiet(tabId, actedAt);
     const dialog = this.host.dialog(tabId);
     if (dialog) return { ...result, openDialog: dialog, next: "Use accept_dialog or dismiss_dialog" };
+    if (!picture) return { ...result, now: await this.host.describe(tabId, context).catch(() => ({})) };
     // The action already happened, so a failed picture must not look like a failed action.
     try { return { ...result, ...await this.look(tabId, context) }; }
     catch (error) { return { ...result, screenshotUnavailable: error instanceof Error ? error.message.slice(0, 200) : "failed" }; }
   }
 
   private async look(tabId: number, context: RequestContext, region?: { x: number; y: number; width: number; height: number }): Promise<Record<string, unknown>> {
-    if (!await this.host.screenshotsAllowed()) fail("FEATURE_DISABLED", "Screenshots are turned off in the GodsHand extension options");
+    if (!await this.host.screenshotsAllowed()) fail("FEATURE_DISABLED", "Screenshots are turned off in the Gods Hand extension options");
     const options: InputOptions = { deadline: context.deadline, signal: context.signal };
     const controller = this.host.controller();
     const metrics = await controller.query(tabId, "Page.getLayoutMetrics", undefined, options) as { cssVisualViewport: { pageX: number; pageY: number; clientWidth: number; clientHeight: number } };

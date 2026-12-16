@@ -12,6 +12,8 @@ export interface DebugIssue {
   message: string;
   count: number;
   at: string;
+  /** Comes from an advert, a tracker or a blocker rather than the site. */
+  noise?: string;
   /** Page load this belongs to; lower than the current one means before the last reload. */
   load: number;
   where?: string;
@@ -44,7 +46,17 @@ interface TabCapture {
   lastDocumentRequest?: string;
   waiters: Set<() => void>;
   dialog?: { type: string; message: string };
+  site: string;
+  /** When the page last sent or received something, ignoring adverts. */
+  traffic: number;
 }
+
+export function isAdHost(url: string): boolean {
+  try { return AD_HOSTS.test(new URL(url).hostname); } catch { return false; }
+}
+
+type SiteOf = (url: string) => string;
+const AD_HOSTS = /(^|\.)(doubleclick|googlesyndication|googleadservices|googletagmanager|googletagservices|google-analytics|adservice|adnxs|adsrvr|amazon-adsystem|criteo|taboola|outbrain|pubmatic|rubiconproject|openx|casalemedia|scorecardresearch|quantserve|moatads|adsafeprotected|smartadserver|yieldmo|sharethrough|3lift|bidswitch|id5-sync|hotjar|clarity|segment|mixpanel|chartbeat|newrelic|nr-data|demdex|everesttech|ads?|adserver|tracking|analytics|pixel)\./i;
 
 const MAX_ISSUES = 300;
 const MAX_REQUESTS = 500;
@@ -136,6 +148,22 @@ export class DebugCapture {
   public isActive(tabId: number): boolean { return this.tabs.has(tabId); }
   public requests(tabId: number): string[] { return [...this.tabs.get(tabId)?.finished ?? []]; }
   public scriptUrl(tabId: number, scriptId: string): string | undefined { return this.tabs.get(tabId)?.scripts.get(scriptId); }
+  /**
+   * Apps that run on a server redraw after it answers. If the page has been talking
+   * since the action, give it a moment of silence, but never hold up a chatty one.
+   */
+  public async quiet(tabId: number, since: number, limitMs = 2_500): Promise<void> {
+    const end = Date.now() + limitMs;
+    for (;;) {
+      const tab = this.tabs.get(tabId);
+      const last = tab?.traffic ?? 0;
+      // Silence while a question is still unanswered is not the end of it.
+      const unanswered = [...tab?.requests.values() ?? []].some((request) => request.startedAt >= since && ["Fetch", "XHR"].includes(request.type ?? "") && !isAdHost(request.url));
+      if (last < since || Date.now() >= end || (!unanswered && Date.now() - last > 300)) return;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    }
+  }
+  public setSite(tabId: number, site: string): void { const tab = this.tabs.get(tabId); if (tab && site) tab.site = site; }
   public dialog(tabId: number): { type: string; message: string } | undefined { return this.tabs.get(tabId)?.dialog; }
   public get cursor(): number { return this.seq; }
 
@@ -145,7 +173,7 @@ export class DebugCapture {
     const pending = this.starting.get(tabId);
     if (pending) return pending;
     const work = (async () => {
-      this.tabs.set(tabId, { startedAt: new Date().toISOString(), load: 1, issues: [], requests: new Map(), finished: [], scripts: new Map(), waiters: new Set() });
+      this.tabs.set(tabId, { startedAt: new Date().toISOString(), load: 1, issues: [], requests: new Map(), site: "", traffic: 0, finished: [], scripts: new Map(), waiters: new Set() });
       try {
         await this.transport.send(tabId, "Network.enable", { maxPostDataSize: 16_384 });
         await this.transport.send(tabId, "Page.enable");
@@ -166,7 +194,27 @@ export class DebugCapture {
     for (const wake of tab?.waiters ?? []) wake();
   }
 
-  public handle(tabId: number, method: string, params: Json): void {
+  private siteOf: SiteOf = () => "";
+
+  /** Names the outsider behind an issue, or nothing when it could be the site's own fault. */
+  private outsider(tab: TabCapture, issue: { where?: string; message: string; request?: FailedRequest }): string | undefined {
+    const address = issue.request?.url ?? /https?:\/\/[^\s)]+/.exec(issue.where ?? "")?.[0];
+    if (!address) return undefined;
+    let host = "";
+    try { host = new URL(address).hostname; } catch { return undefined; }
+    if (AD_HOSTS.test(host) || /BLOCKED_BY_CLIENT/.test(`${issue.message} ${issue.request?.failure ?? ""}`)) return host;
+    if (!tab.site || this.siteOf(address) === tab.site) return undefined;
+    // The site's own code calling another service is the site's business.
+    const caller = /https?:\/\/[^\s)]+/.exec(issue.request?.startedBy?.[0] ?? "")?.[0];
+    if (issue.request) return caller && this.siteOf(caller) === tab.site ? undefined : ["Fetch", "XHR", "Script", "Stylesheet"].includes(issue.request.type ?? "") && !caller ? undefined : host;
+    return undefined;
+  }
+
+  public handle(tabId: number, method: string, params: Json, siteOf?: SiteOf): void {
+    if (siteOf) this.siteOf = siteOf;
+    const talking = this.tabs.get(tabId);
+    if (talking && (/^Network\.webSocketFrame(Sent|Received)$/.test(method) || (method === "Network.requestWillBeSent" && !isAdHost(String(record(params.request).url ?? "")))
+      || (/^Network\.loading(Finished|Failed)$/.test(method) && talking.requests.has(String(params.requestId))))) talking.traffic = Date.now();
     const tab = this.tabs.get(tabId);
     if (!tab) return;
     switch (method) {
@@ -189,8 +237,12 @@ export class DebugCapture {
     if (!tab) return { active: false, issues: [], pendingRequests: [], cursor: this.seq };
     const limit = options.limit ?? 30;
     const matching = tab.issues.filter((issue) => issue.seq > (options.since ?? 0) && (options.includeLogs || issue.level !== "info"));
+    const loud = (issue: DebugIssue): boolean => options.includeLogs === true || issue.noise === undefined;
     // After a reload the old page's errors are history, unless the caller asked for everything since a point.
-    const current = options.since === undefined ? matching.filter((issue) => issue.load === tab.load) : matching;
+    const recent = options.since === undefined ? matching.filter((issue) => issue.load === tab.load) : matching;
+    const current = recent.filter(loud);
+    const hosts = new Map<string, number>();
+    for (const issue of recent) if (!loud(issue)) hosts.set(issue.noise!, (hosts.get(issue.noise!) ?? 0) + issue.count);
     const now = Date.now();
     return {
       active: true,
@@ -199,17 +251,18 @@ export class DebugCapture {
       ...(tab.dialog === undefined ? {} : { openDialog: tab.dialog }),
       issues: [...current].sort((a, b) => b.seq - a.seq).slice(0, limit),
       omitted: Math.max(0, current.length - limit),
-      beforeLastReload: matching.length - current.length,
+      beforeLastReload: matching.length - recent.length,
+      ...(hosts.size ? { adsAndTrackers: `${[...hosts.values()].reduce((sum, count) => sum + count, 0)} errors from ${[...hosts.keys()].slice(0, 4).join(", ")}${hosts.size > 4 ? ` and ${hosts.size - 4} more` : ""} are left out. They are rarely the cause; includeLogs shows them` } : {}),
       pendingRequests: [...tab.requests.values()]
         .filter((request) => request.load === tab.load && now - request.startedAt > SLOW_REQUEST_MS && !["EventSource", "WebSocket"].includes(request.type ?? ""))
         .slice(0, 10)
-        .map(({ startedAt, load: _load, ...request }) => ({ ...request, waitingMs: now - startedAt })),
+        .filter((request) => !AD_HOSTS.test(new URL(request.url).hostname)).map(({ startedAt, load: _load, ...request }) => ({ ...request, waitingMs: now - startedAt })),
     };
   }
 
   /** Resolves when an error or warning newer than `since` arrives, or on timeout. */
   public async waitForIssue(tabId: number, since: number, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
-    const found = (): boolean => this.tabs.get(tabId)?.issues.some((issue) => issue.seq > since && issue.level !== "info") === true;
+    const found = (): boolean => this.tabs.get(tabId)?.issues.some((issue) => issue.seq > since && issue.level !== "info" && issue.noise === undefined) === true;
     const deadline = Date.now() + timeoutMs;
     while (!found()) {
       const tab = this.tabs.get(tabId);
@@ -226,7 +279,9 @@ export class DebugCapture {
   }
 
   private add(tab: TabCapture, issue: Omit<DebugIssue, "seq" | "count" | "at" | "load"> & { at?: number | undefined; load?: number }): void {
-    const { at, load = tab.load, ...rest } = issue;
+    const { at, load = tab.load, ...told } = issue;
+    const noise = this.outsider(tab, told as { where?: string; message: string; request?: FailedRequest });
+    const rest = { ...told, ...(noise === undefined ? {} : { noise }) };
     const same = tab.issues.find((other) => other.load === load && other.kind === rest.kind && other.message === rest.message && other.where === rest.where);
     const time = new Date(at ?? Date.now()).toISOString();
     if (same) {

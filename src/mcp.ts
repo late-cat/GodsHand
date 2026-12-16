@@ -1,4 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { readFileSync } from "node:fs";
 import { z } from "zod";
 import type { BridgeClient } from "./bridge.js";
 import type { ActRequest, FindRequest, ObserveRequest, ScrollRequest, WaitCondition, WaitRequest } from "./observation/types.js";
@@ -54,6 +55,9 @@ function normalizeCondition(value: z.infer<typeof conditionSchema>): WaitConditi
   };
 }
 
+/** package.json is the one place the version is written; the build copies it into the extension. */
+export const VERSION = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
+
 export function createMcpServer(bridge: BridgeClient, options: { advanced?: boolean } = {}): McpServer {
   const recipes = new RecipeService();
   const recipeExecutor = new RecipeExecutor(bridge, recipes);
@@ -61,7 +65,7 @@ export function createMcpServer(bridge: BridgeClient, options: { advanced?: bool
   const advanced = options.advanced ?? (process.env.GODS_HAND_ADVANCED === "1" || recipes.configured);
   const server = new McpServer({
     name: "gods-hand",
-    version: "0.2.0",
+    version: VERSION,
   }, { instructions: advanced ? TIERED_POLICY : SIMPLE_POLICY });
 
   registerPhase5Tools(server, bridge, recipes, compiler, advanced);

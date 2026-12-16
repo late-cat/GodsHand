@@ -1,6 +1,7 @@
 import { isEditableElement, SemanticCollector, SemanticResolutionError } from "../observation/semantic.js";
 import { OperationDeadline } from "../deadline.js";
-import { redactSecrets } from "../observation/redaction.js";
+import { findPianoKeys, pressedKeys } from "../observation/piano.js";
+import { editorText, insertContent, lostFormatting, offerEditor, prepareEditor, readText } from "../observation/write.js";
 import { inspectElement, readPerformance, readStorage } from "../observation/inspect.js";
 import { readPageProblems } from "../observation/problems.js";
 import type {
@@ -23,7 +24,7 @@ import type {
 } from "./agent-protocol.js";
 import type { MediaControl, MediaState } from "../observation/types.js";
 
-const GLOBAL_KEY = "__godsHandPageAgentV5";
+const GLOBAL_KEY = "__godsHandPageAgentV6";
 
 interface NativePoint {
   x: number;
@@ -353,7 +354,7 @@ class PageAgentRuntime {
         url: location.href,
         title: document.title.slice(0, 200),
         readyAt: new Date().toISOString(),
-        agentVersion: 5,
+        agentVersion: 6,
         framePosition: framePosition(),
       });
     } catch {
@@ -432,7 +433,43 @@ class PageAgentRuntime {
         return inspectElement(this.collector.resolve(ref).element);
       }
       case "page_text":
-        return { text: redactSecrets((document.body?.innerText ?? "").replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n").trim()) };
+        return asRecord(await readText());
+      case "nearby": {
+        // How far up the page one must go from each control to meet the given words:
+        // the control in the right card is always closer than the same one in another card.
+        if (!isRecord(request.payload) || !Array.isArray(request.payload.refs) || typeof request.payload.within !== "string") throw new AgentInputError("INVALID_ACTION", "refs and within are required");
+        const words = request.payload.within.replace(/\s+/g, " ").trim().toLowerCase();
+        const says = (element: Element): boolean => `${element.getAttribute("aria-label") ?? ""} ${element.textContent ?? ""}`.replace(/\s+/g, " ").toLowerCase().includes(words);
+        const distance: Record<string, number> = {};
+        for (const ref of request.payload.refs.slice(0, 60).map(String)) {
+          let element: Element | null = this.collector.elementFor(ref);
+          for (let steps = 0; element && element !== document.body && steps < 30; steps += 1) {
+            if (says(element)) { distance[ref] = steps; break; }
+            element = element.parentElement ?? (element.getRootNode() instanceof ShadowRoot ? (element.getRootNode() as ShadowRoot).host : null);
+          }
+        }
+        return { distance };
+      }
+      case "link_at": {
+        const at = isRecord(request.payload) ? document.elementFromPoint(Number(request.payload.x), Number(request.payload.y)) : null;
+        const link = at?.closest<HTMLAnchorElement>("a[href]");
+        return { href: link?.href ?? null, newTab: link?.target === "_blank" };
+      }
+      case "piano_keys":
+        return asRecord(findPianoKeys());
+      case "piano_pressed":
+        return asRecord(pressedKeys());
+      case "write_offer":
+        return asRecord(offerEditor());
+      case "write_prepare": {
+        const where = isRecord(request.payload) ? request.payload.where : undefined;
+        return asRecord(prepareEditor(where === "replace" || where === "cursor" ? where : "end"));
+      }
+      case "write_insert":
+        if (!isRecord(request.payload) || typeof request.payload.content !== "string") throw new AgentInputError("INVALID_INPUT", "content is required");
+        return asRecord(insertContent(request.payload.content));
+      case "write_read":
+        return { text: await editorText(isRecord(request.payload) && typeof request.payload.content === "string" ? request.payload.content : ""), lost: isRecord(request.payload) && typeof request.payload.content === "string" ? lostFormatting(request.payload.content) : [] };
       case "page_problems":
         return asRecord(readPageProblems());
       case "media_state":

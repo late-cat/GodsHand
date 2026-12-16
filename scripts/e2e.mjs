@@ -1,9 +1,10 @@
 // Drives the built server and extension against a real Chrome with a throwaway profile.
 // Usage: npm run build && npm run test:e2e   (CHROME_PATH overrides the browser)
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { createServer as createSecureServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -16,7 +17,7 @@ const children = [];
 
 const PAGE = `<!doctype html><title>Fixture shop</title>
 <style>.key{display:inline-block;width:40px;height:80px;border:1px solid}#box,#drop,#src,#dst{width:80px;height:50px;display:inline-block;border:1px solid}</style>
-<button id=save>Save order</button> <button id=ask>Delete all</button> <button id=dbl>Double</button> <button id=covered style="position:relative">Covered</button><i id=cover style="position:absolute;margin-left:-70px;width:70px;height:24px;background:#0002"></i> <a href="/other" target=_blank>Open report</a>
+<button id=save>Save order</button> <button id=ask>Delete all</button> <button id=dbl>Double</button> <button id=covered style="position:relative">Covered</button><i id=cover style="position:absolute;margin-left:-70px;width:70px;height:24px;background:#0002"></i> <a href="/other" target=_blank>Open report</a> <button onclick="window.open('/other')">Pop out</button>
 <label>Size <select id=size><option value=s>Small</option><option value=l>Large</option></select></label> <textarea id=area rows=2 cols=30></textarea> <button id=ok>Count</button> <span id=count>0</span>
 <div id=msg role=alert></div>
 <label>Name <input id=name value="OLD NAME"></label>
@@ -52,7 +53,33 @@ const HARD = `<!doctype html><meta charset=utf-8><title>Hard page</title><style>
 <button id=nav>Open settings</button> <iframe src="/inner" width=200 height=50 style="border:5px solid"></iframe> <div style="height:1500px"></div><iframe src="OTHER/inner" width=200 height=50 style="border:5px solid"></iframe>
 <script>window.log={submits:0,frames:[]};f.onsubmit=e=>{e.preventDefault();log.submits++;log.form=Object.fromEntries(new FormData(f))};combo.onclick=()=>{opts.hidden=!opts.hidden};opts.onclick=e=>{log.priority=e.target.textContent;opts.hidden=true};sign.onclick=()=>{log.archived=true};
 nav.onclick=()=>history.pushState({},"","/hard/settings");let n=0;rt.onkeydown=()=>{location.hash="h"+(n++)};onmessage=e=>log.frames.push(e.data)</script>`;
+// Imitates how Google Docs takes a paste in a hidden frame, alongside an ordinary rich editor and a text area.
+const BUSY = `<!doctype html><meta charset=utf-8><title>Videos</title><div id=feed></div><script src="http://cdn.doubleclick.test/ad.js"></script>
+<script>window.played=[];const titles=["Sorry - Justin Bieber","Sorry Not Sorry - Demi Lovato","Baby - Justin Bieber","Peaches - Justin Bieber"];
+titles.forEach((t,i)=>{const c=document.createElement("div");c.className="card";c.innerHTML="<h3>"+t+"</h3><button>Play</button> <button>Save</button>";c.querySelector("button").onclick=()=>{played.push(t);if(i===2)open("http://popup-ads.test:"+location.port+"/other");if(i===3)open("/other")};feed.append(c)});
+let n=0;setInterval(()=>{const ad=document.createElement("div");ad.className="card";ad.innerHTML="<h3>Sponsored "+(++n)+"</h3><button>Play</button>";ad.querySelector("button").onclick=()=>played.push("AD");feed.prepend(ad);if(feed.children.length>9)feed.children[0].remove()},150);
+setTimeout(()=>{fetch("http://tracker.criteo.test/x").catch(()=>{});fetch("/api/save").then(r=>r.json()).then(d=>d.order.id)},300)</script>`;
+const LAB = `<!doctype html><meta charset=utf-8><title>Lab</title><h1>Course header</h1><iframe src="/lab-inside" width=800 height=400></iframe>`;
+const LAB_INSIDE = `<!doctype html><meta charset=utf-8><p>Task: rename the table to prices and import it.</p><div><span>Name</span><div><input id=n value=old></div></div><table role=grid><tr role=row>${"<td role=gridcell>1.87</td>".repeat(30)}</tr></table><button id=go>Import</button><div id=late></div>
+<script>go.onclick=async()=>{await fetch("/slow");late.innerHTML="<b>Imported "+n.value+"</b>"}</script>`;
+const PIANO = `<!doctype html><title>Piano</title><style>.k{display:inline-block;width:34px;height:120px;border:1px solid}.k.on{background:gold}</style><div style="height:900px"></div><div id=p></div><iframe src="http://ads.test/never"></iframe><iframe src="/never"></iframe>
+<script>const n=["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];for(let m=48;m<72;m++){const d=document.createElement("div");d.className="k";d.dataset.note=n[m%12]+(Math.floor(m/12)-1);p.append(d)}
+window.struck=[];window.most=0;const down=new Map();const on=e=>{const k=e.target.closest(".k");if(k){k.classList.add("on");down.set(e.pointerId,k);struck.push([k.dataset.note,Math.round(performance.now())]);most=Math.max(most,down.size)}};const off=e=>{down.get(e.pointerId)?.classList.remove("on");down.delete(e.pointerId)};addEventListener("pointerdown",on);addEventListener("pointerup",off);addEventListener("pointercancel",off)</script>`;
+const EDITORS = `<!doctype html><meta charset=utf-8><title>Editors</title><div role=grid><div role=gridcell aria-label="dark blue 2" id=cell style="width:20px;height:20px;background:#00f"></div></div><div role=gridcell aria-label="dark purple 1" style="width:20px;height:20px"></div>
+<div id=rich contenteditable aria-label="Article" style="width:600px;min-height:200px;border:1px solid"><p>Old words.</p></div><textarea id=plain aria-label="Notes" style="width:300px;height:60px">first</textarea>
+<script>window.hits=0;cell.onclick=()=>{hits+=1};window.pasted=[];if(location.search==="?own")rich.addEventListener("paste",e=>{e.preventDefault();pasted.push(e.clipboardData.getData("text/html"));rich.innerHTML+=e.clipboardData.getData("text/html")})</script>`;
 const site = createServer((request, response) => {
+  if (request.url === "/never") return; // An advert that never finishes loading.
+  if (request.url.startsWith("/lab")) { response.writeHead(200, { "content-type": "text/html" }); response.end(request.url === "/lab" ? LAB : LAB_INSIDE); return; }
+  if (request.url === "/slow") { setTimeout(() => response.end("ok"), 700); return; }
+  if (request.url === "/busy") { response.writeHead(200, { "content-type": "text/html" }); response.end(BUSY); return; }
+  if (request.url.startsWith("/keys")) { // A piano without any labels, then one labelled with MIDI numbers.
+    response.writeHead(200, { "content-type": "text/html" });
+    response.end(PIANO.replace('d.dataset.note=n[m%12]+(Math.floor(m/12)-1);p.append(d)', request.url.endsWith("midi") ? 'd.dataset.midi=m;d.dataset.note="";p.append(d)' : 'if([1,3,6,8,10].includes(m%12)){d.style.cssText="position:absolute;height:70px;width:18px;background:#000;margin-left:-10px"}d.real=m;p.append(d)').replace("k.dataset.note", "String(k.real??k.dataset.midi)"));
+    return;
+  }
+  if (request.url === "/piano") { response.writeHead(200, { "content-type": "text/html" }); response.end(PIANO); return; }
+  if (request.url.startsWith("/editors")) { response.writeHead(200, { "content-type": "text/html" }); response.end(EDITORS); return; }
   if (request.url.startsWith("/hard")) { response.writeHead(200, { "content-type": "text/html" }); response.end(HARD.replace("OTHER", `http://other.test:${site.address().port}`)); return; }
   if (request.url === "/inner") { response.writeHead(200, { "content-type": "text/html" }); response.end(`<body style="margin:6px"><button onclick="parent.postMessage(location.hostname,'*')">Pay now</button>`); return; }
   if (request.url.startsWith("/api/save")) {
@@ -100,7 +127,7 @@ function mcp(name) {
 
 async function chrome() {
   const child = spawn(CHROME, [...(process.env.HEADED ? [] : ["--headless=new"]), "--remote-debugging-pipe", "--enable-unsafe-extension-debugging",
-    `--user-data-dir=${join(work, "profile")}`, "--no-first-run", "--no-default-browser-check", "--host-resolver-rules=MAP *.test 127.0.0.1", "--window-size=1200,900", "about:blank"],
+    `--user-data-dir=${join(work, "profile")}`, "--no-first-run", "--no-default-browser-check", "--host-resolver-rules=MAP *.test 127.0.0.1, MAP docs.google.com 127.0.0.1", "--ignore-certificate-errors", "--window-size=1200,900", "about:blank"],
   { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
   children.push(child);
   let buffer = ""; let id = 0; const pending = new Map();
@@ -123,6 +150,7 @@ await new Promise((resolve, reject) => {
   probe.listen(PORT, "127.0.0.1", () => probe.close(resolve));
 });
 
+let docs;
 const results = [];
 async function check(name, run) {
   const started = Date.now();
@@ -139,6 +167,26 @@ try {
   await writeFile(join(work, "package.json"), '{"type":"module"}');
   const worker = join(work, "server/extension/service-worker.js");
   await writeFile(worker, (await readFile(worker, "utf8")).replaceAll("127.0.0.1:8765", `127.0.0.1:${PORT}`));
+
+  // A stand-in for Google Docs: a canvas with a hidden typing frame, saving a moment after each change.
+  execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=docs.google.com", "-keyout", join(work, "key.pem"), "-out", join(work, "cert.pem")], { stdio: "ignore" });
+  let saved = "<p>Old paragraph.</p>";
+  docs = createSecureServer({ key: await readFile(join(work, "key.pem")), cert: await readFile(join(work, "cert.pem")) }, (request, response) => {
+    let body = "";
+    request.on("data", (data) => { body += data; }).on("end", () => {
+      if (request.url.endsWith("/save")) { saved = body; response.end(); return; }
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": "require-trusted-types-for 'script'" });
+      response.end(request.url.endsWith("/mobilebasic") ? `<html><head><style>.x{}</style></head><body><script>var x="noise"</script><div class="doc">${saved}</div></body></html>`
+        : `<!doctype html><title>Plan - Google Docs</title><div>File Edit View 9 8 7 6 5</div><canvas width=600 height=300></canvas><iframe class="docs-texteventtarget-iframe" style="position:absolute;width:1px;height:1px;opacity:0"></iframe><script>
+        let html = ${JSON.stringify(saved)}, all = false, timer; window.model = () => html;
+        const save = () => { clearTimeout(timer); timer = setTimeout(() => fetch("/document/d/abc/save", { method: "POST", body: html }), 1200); };
+        const frame = document.querySelector("iframe").contentDocument; const box = frame.createElement("div"); box.contentEditable = "true"; box.setAttribute("aria-label", "Document content"); frame.body.append(box);
+        box.addEventListener("keydown", (e) => { e.preventDefault(); if ((e.metaKey || e.ctrlKey) && e.key === "a") all = true; else if (e.key === "Backspace" && all) { html = ""; all = false; save(); } else if (e.key === "Enter") { html += "<p></p>"; save(); } });
+        box.addEventListener("paste", (e) => { e.preventDefault(); html += e.clipboardData.getData("text/html"); save(); });
+        </script>`);
+    });
+  });
+  await new Promise((resolve) => docs.listen(0, "127.0.0.1", resolve));
 
   const cdp = await chrome();
   const { id: extensionId } = await cdp("Extensions.loadUnpacked", { path: join(work, "server/extension") });
@@ -354,6 +402,10 @@ try {
     assert.ok(result.openedTab?.tabId, JSON.stringify({ ...result, picture: undefined }));
     assert.equal((await one.call("page_read")).title, "Other");
     await one.call("page_target_select", { tabId: home });
+    // The report now covers the page, and Chrome would name it as the opener of the next tab.
+    const popped = await use("left_click", { target: "Pop out" });
+    assert.ok(popped.openedTab?.tabId && popped.openedTab.tabId !== result.openedTab.tabId, JSON.stringify({ ...popped, picture: undefined }));
+    await one.call("page_target_select", { tabId: home });
   });
   await check("the icon tells the truth as access changes", async () => {
     assert.match(await iconTitle(home), /can use this tab/);
@@ -427,7 +479,7 @@ try {
       { action: "left_click", target: "Open settings" },
     ] });
     assert.equal(result.stepsDone, 9, JSON.stringify({ ...result, picture: undefined }));
-    assert.ok(result.picture);
+    assert.equal(result.picture, undefined);
     const log = await evaluate("log");
     assert.deepEqual(log.form, { name: "Asha Rao", country: "India", terms: "on" });
     assert.deepEqual([log.submits, log.priority, log.archived], [1, "High", true]);
@@ -446,6 +498,111 @@ try {
     assert.equal(stale.errorCode, "SCREENSHOT_OUTDATED", JSON.stringify(stale).slice(0, 300));
     assert.equal(await evaluate("pressed"), 1);
   });
+  await check("plays written music with chords and both hands, beside adverts that never load", async () => {
+    await evaluate(`location.href = "${origin}/piano"`); await sleep(700);
+    const started = Date.now();
+    const read = await one.call("page_read", { tabId: home });
+    assert.equal(read.title, "Piano", JSON.stringify(read).slice(0, 300));
+    assert.ok(Date.now() - started < 4_000, `reading took ${Date.now() - started}ms`);
+    const played = await one.call("page_play", { tabId: home, bpm: 240, tune: "E5 D#5 E5 E5 [C5 E5 G5]:2", bass: "C3:2 G2:2 C3:2" });
+    assert.deepEqual([played.status, played.confirmed, played.notes], ["ok", true, 10], JSON.stringify(played));
+    const struck = await evaluate("struck");
+    assert.deepEqual(struck.map(([note]) => note).sort(), ["C3", "C3", "C4", "D#4", "E4", "E4", "E4", "E4", "G3", "G4"].sort(), JSON.stringify(struck));
+    assert.equal(await evaluate("most"), 4);
+    assert.equal(await evaluate("document.querySelectorAll('.on').length"), 0);
+    console.log(`      10 notes, at most 4 together, latest ${played.worstLateMs}ms late`);
+  });
+  await check("works inside an embedded lab: reads the task, fills an unlabelled box, waits for a slow server", async () => {
+    await evaluate(`location.href = "${origin}/lab"`); await sleep(900);
+    const page = await one.call("page_read", { tabId: home });
+    assert.match(page.text, /Course header[^]*embedded frame[^]*rename the table to prices/, page.text);
+    assert.ok(!page.controls.includes("gridcell"), page.controls);
+    const result = await one.call("page_steps", { tabId: home, steps: [{ action: "fill", target: "Name", text: "prices" }, { action: "left_click", target: "Import" }] });
+    assert.equal(result.stepsDone, 2, JSON.stringify(result).slice(0, 400));
+    assert.equal(await evaluate("frames[0].document.getElementById('late').innerText"), "Imported prices");
+  });
+  await check("finds the notes on pianos with numbers, or with no labels at all", async () => {
+    for (const kind of ["midi", "bare"]) {
+      await evaluate(`location.href = "${origin}/keys-${kind}"`); await sleep(700);
+      const played = await one.call("page_play", { tabId: home, bpm: 300, tune: "C4 C#4 E4 [F4 A4]" });
+      assert.deepEqual([played.status, played.confirmed], ["ok", true], `${kind}: ${JSON.stringify(played)}`);
+      assert.deepEqual((await evaluate("struck")).map(([note]) => Number(note)), [60, 61, 64, 65, 69], kind);
+    }
+  });
+  await check("keeps its place on a busy page with lookalikes, moving adverts and pop-ups", async () => {
+    await evaluate(`location.href = "${origin}/busy"`); await sleep(1500);
+    const click = (within, extra = {}) => one.call("page_computer", { action: "left_click", target: "Play", tabId: home, ...(within ? { within } : {}), ...extra });
+    const vague = await click();
+    assert.equal(vague.errorCode, "AMBIGUOUS_TARGET"); assert.match(vague.message, /within/);
+    assert.equal((await click("Sorry Not Sorry")).status, "ok");
+    assert.equal((await click("Sorry - Justin")).status, "ok");
+    const popup = await click("Baby");
+    assert.match(popup.popupIgnored ?? "", /popup-ads\.test/, JSON.stringify(popup).slice(0, 400));
+    assert.deepEqual(await evaluate("played"), ["Sorry Not Sorry - Demi Lovato", "Sorry - Justin Bieber", "Baby - Justin Bieber"]);
+    const followed = await click("Peaches");
+    assert.ok(followed.openedTab?.tabId, JSON.stringify(followed).slice(0, 300));
+    await one.call("page_target_select", { tabId: home });
+    const report = await one.call("page_debug", { tabId: home });
+    assert.ok(report.issues.some((issue) => /reading 'id'/.test(issue.message)), JSON.stringify(report.issues).slice(0, 500));
+    assert.ok(!JSON.stringify(report.issues).includes("criteo") && !JSON.stringify(report.issues).includes("doubleclick"), JSON.stringify(report.issues).slice(0, 600));
+    assert.match(report.adsAndTrackers ?? "", /criteo|doubleclick/);
+  });
+  await check("a task stays on its tab when the user looks at another switched-on tab", async () => {
+    const agent = mcp("sticky"); await agent.start();
+    await cdp("Target.activateTarget", { targetId }); await sleep(200);
+    assert.equal((await agent.call("page_read")).title, "Videos");
+    const { targetId: second } = await cdp("Target.createTarget", { url: `${origin}/editors` }); await sleep(600);
+    const secondId = await inPopup("chrome.tabs.query({ url: 'http://localhost/editors*' }).then((tabs) => tabs[0].id)");
+    await control("enable", secondId); await cdp("Target.activateTarget", { targetId: second }); await sleep(200);
+    const still = await agent.call("page_read");
+    assert.equal(still.title, "Videos");
+    assert.deepEqual([still.userIsLookingAt?.tabId, still.userIsLookingAt?.title], [secondId, "Editors"]);
+    assert.equal((await agent.call("page_read", { tabId: secondId })).title, "Editors");
+    assert.equal((await agent.call("page_read")).title, "Editors");
+    await cdp("Target.closeTarget", { targetId: second }); await cdp("Target.activateTarget", { targetId }); await sleep(300);
+    assert.equal((await agent.call("page_read")).title, "Videos");
+    agent.child.stdin.end();
+  });
+  await check("writes a formatted, coloured piece in one call and confirms it", async () => {
+    for (const address of ["/editors", "/editors?own"]) {
+      await use("navigate", { tabId: home, url: origin + address, screenshot: false });
+      const piece = '<h1 style="color:#0b5394">Big title</h1><p onclick="hits=99">Some <b style="color:rgb(153, 0, 0)">red words</b><img src=x onerror="hits=99"></p><ul><li>one</li><li>two</li></ul><script>hits=99</scr' + 'ipt>';
+      const added = await one.call("page_write", { tabId: home, content: piece });
+      assert.deepEqual([added.status, added.confirmed, added.words], ["ok", true, 7], JSON.stringify(added).slice(0, 500));
+      assert.equal(added.picture, undefined);
+      assert.deepEqual(await evaluate("[rich.querySelector('h1').style.color, rich.querySelector('b').style.color, rich.querySelectorAll('li').length, rich.innerText.includes('Old words'), rich.querySelectorAll('img,script,[onclick]').length, hits]"),
+        ["rgb(11, 83, 148)", "rgb(153, 0, 0)", 2, true, 0, 0], address);
+    }
+    await use("navigate", { tabId: home, url: `${origin}/editors`, screenshot: false });
+    const replaced = await one.call("page_write", { tabId: home, where: "replace", content: "# New\n\nOnly **this** now" });
+    assert.ok(replaced.confirmed, JSON.stringify(replaced).slice(0, 400));
+    assert.equal(await evaluate("rich.innerText.includes('Old words')"), false);
+    const note = await one.call("page_write", { tabId: home, target: "Notes", content: "second line" });
+    assert.ok(note.confirmed, JSON.stringify(note).slice(0, 400));
+    assert.equal(await evaluate("plain.value"), "first\nsecond line");
+  });
+  await check("writes, replaces and reads back a Google Doc", async () => {
+    await use("navigate", { tabId: home, url: `https://docs.google.com:${docs.address().port}/document/d/abc/edit`, screenshot: false });
+    const before = await one.call("page_read", { tabId: home });
+    assert.equal(before.text, "Old paragraph.", JSON.stringify(before).slice(0, 400));
+    const added = await one.call("page_write", { tabId: home, content: '<h1 style="color:#0b5394">Plan</h1><p>Two more words.</p>' });
+    assert.deepEqual([added.confirmed, added.words], [true, 4], JSON.stringify(added).slice(0, 500));
+    assert.match(added.documentNow, /^Old paragraph\.\nPlan\nTwo more words\.$/);
+    const replaced = await one.call("page_write", { tabId: home, where: "replace", content: "# Fresh start" });
+    assert.deepEqual([replaced.confirmed, replaced.documentNow], [true, "Fresh start"], JSON.stringify(replaced).slice(0, 500));
+    assert.match(await evaluate("model()"), /^<h1>Fresh start<\/h1>$/);
+    await use("navigate", { tabId: home, url: `${origin}/editors`, screenshot: false });
+  });
+  await check("clicks colour cells by name, answers in words, and suggests names for a wrong guess", async () => {
+    const clicked = await one.call("page_computer", { tabId: home, action: "left_click", target: "dark blue 2" });
+    assert.equal(await evaluate("hits"), 1);
+    assert.equal(clicked.picture, undefined);
+    assert.equal(clicked.now?.title, "Editors", JSON.stringify(clicked).slice(0, 300));
+    const wrong = await one.call("page_steps", { tabId: home, steps: [{ action: "left_click", target: "dark purple 2" }] });
+    assert.match(wrong.message, /Similar: .*dark purple 1/, JSON.stringify(wrong).slice(0, 400));
+    assert.ok(!JSON.stringify(wrong).includes("__godsHandTrace"));
+    await use("navigate", { tabId: home, url: `${origin}/hard`, screenshot: false });
+  });
   await check("typing continues while the page rewrites its own address", async () => {
     const result = await one.call("page_steps", { steps: [{ action: "left_click", target: "Comment" }, { action: "type", text: "This is " }, { action: "key", text: process.platform === "darwin" ? "cmd+b" : "ctrl+b" }, { action: "type", text: "urgent and important" }] });
     assert.equal(result.stepsDone, 4, JSON.stringify({ ...result, picture: undefined }));
@@ -456,7 +613,7 @@ try {
     await evaluate("document.querySelector('#f button').focus()");
     const result = await one.call("page_steps", { steps: [{ action: "type", text: "a b c" }, { action: "left_click", target: "Open settings" }] });
     assert.deepEqual([result.errorCode, result.failedStep, result.stepsDone], ["NOT_IN_A_FIELD", 1, 0], JSON.stringify({ ...result, picture: undefined }));
-    assert.equal(await evaluate("log.submits"), 1);
+    assert.equal(await evaluate("log.submits"), 0);
   });
   await check("clicks inside embedded frames by name, including another site's", async () => {
     const ambiguous = await one.call("page_computer", { action: "left_click", target: "Pay now" });
@@ -515,6 +672,7 @@ try {
 } finally {
   for (const child of children) child.kill();
   site.close();
+  docs?.close();
   await sleep(500);
   await rm(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }

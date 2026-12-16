@@ -15,7 +15,7 @@ export interface InputSequenceHost {
 }
 
 export const INPUT_SEQUENCE_LIMITS = Object.freeze({
-  maxEvents: MAX_INPUT_EVENTS, maxDurationMs: MAX_SEQUENCE_MS, maxLatenessMs: 150,
+  maxEvents: MAX_INPUT_EVENTS, maxDurationMs: MAX_SEQUENCE_MS, maxLatenessMs: 600,
   maxRunningTabs: 8, maxPendingPerTab: 2, maxPendingTotal: 16, maxClaims: 256,
   contextCapMs: 1_000, dispatchCapMs: 1_000, cleanupBudgetMs: 2_000,
   storageBudgetMs: 3_000, resolveBudgetMs: 5_000,
@@ -422,7 +422,8 @@ export class InputSequenceRunner {
       // before any dispatch. A restarted worker reports unknown, never resumes.
       await this.persist();
       throwIfAborted(signal, "input.running");
-      const base = performance.now();
+      let base = performance.now();
+      let slipped = 0;
       record.startedAt = Date.now();
       const deadline = OperationDeadline.after(record.durationMs + INPUT_SEQUENCE_LIMITS.maxLatenessMs + INPUT_SEQUENCE_LIMITS.dispatchCapMs);
       let previousOffset: number | undefined;
@@ -431,12 +432,16 @@ export class InputSequenceRunner {
         this.assertStorage();
         throwIfAborted(signal, "input.schedule");
         deadline.throwIfExpired("input.schedule");
-        const due = base + event.atMs;
-        // Equal offsets are ordered chord events. A distinct onset which became
-        // overdue during the previous dispatch is stopped, never burst-caught-up.
-        if (previousOffset !== undefined && event.atMs > previousOffset && previousFinishedAt > due) {
-          this.missedTiming(record, index, event, base);
+        // Equal offsets are ordered chord events. When a slow page overruns the next
+        // onset, the rest of the timeline moves back: rushing to catch up would ruin
+        // the rhythm, and stopping would lose the tune over one slow first note.
+        const overrun = previousOffset !== undefined && event.atMs > previousOffset ? previousFinishedAt - (base + event.atMs) : 0;
+        if (overrun > 0) {
+          if (slipped + overrun > INPUT_SEQUENCE_LIMITS.maxLatenessMs) this.missedTiming(record, index, event, base);
+          slipped += overrun;
+          base += overrun;
         }
+        const due = base + event.atMs;
         record.stage = "input.schedule";
         await this.waitUntil(due, deadline, signal);
         record.stage = "input.eventContext";

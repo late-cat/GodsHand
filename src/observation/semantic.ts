@@ -125,6 +125,22 @@ function labelOwnText(label: Element): string {
   return copy.textContent ?? "";
 }
 
+/** Many apps print "Name" beside a box without connecting the two; a person still reads it as the label. */
+function wordsBefore(element: Element): string {
+  let current: Element | null = element;
+  for (let level = 0; current && level < 4; level += 1) {
+    const before: Element | null = current.previousElementSibling;
+    if (before) {
+      const words = normalize(before.textContent).replace(/[:*\s]+$/, "");
+      // Another control in between means the words belong to that one.
+      if (before.matches("input, select, textarea, button") || before.querySelector("input, select, textarea, button")) return "";
+      if (words) return words.length <= 40 ? words : "";
+    }
+    current = current.parentElement;
+  }
+  return "";
+}
+
 function getAccessibleName(element: Element, role: string): string {
   const ariaLabel = normalize(element.getAttribute("aria-label"));
   if (ariaLabel) return ariaLabel;
@@ -147,8 +163,9 @@ function getAccessibleName(element: Element, role: string): string {
 
   const placeholder = normalize(element.getAttribute("placeholder"));
   const text = getText(element);
-  if (text && role !== "textbox") return text;
-  return placeholder || normalize(element.getAttribute("title"));
+  if (text && role !== "textbox" && tagName !== "select") return text;
+  const named = placeholder || normalize(element.getAttribute("title"));
+  return named || (["input", "textarea", "select"].includes(tagName) ? wordsBefore(element) : "");
 }
 
 function isDisabled(element: Element): boolean {
@@ -207,7 +224,7 @@ function getActions(element: Element, role: string): SemanticAction[] {
   const actions: SemanticAction[] = [];
   const tagName = element.tagName.toLowerCase();
   if (
-    ["a", "link", "button", "summary", "checkbox", "radio", "option", "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "switch", "combobox", "textbox", "searchbox", "slider", "spinbutton", "treeitem"].includes(role) ||
+    ["a", "link", "button", "summary", "checkbox", "radio", "option", "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "switch", "combobox", "textbox", "searchbox", "slider", "spinbutton", "treeitem", "gridcell"].includes(role) ||
     ["a", "button", "summary", "input", "textarea", "select"].includes(tagName) || isContentEditable(element)
   ) {
     actions.push("click");
@@ -406,6 +423,8 @@ export class SemanticCollector {
       target: this.resolve(targetNode.ref, snapshot.snapshotId, snapshot.revision),
     };
   }
+
+  public elementFor(ref: string): Element | null { return this.refToElement.get(ref) ?? null; }
 
   public resolve(ref: string, snapshotId?: string, revision?: number): ResolvedSemanticTarget {
     const snapshot = this.currentSnapshot ?? this.observe({ includeOffscreen: true });

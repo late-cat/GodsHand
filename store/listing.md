@@ -1,44 +1,74 @@
 # Chrome Web Store listing
 
-**Name:** GodsHand (kept short because Chrome shows it in the "started debugging this browser" bar)
+What to enter at https://chrome.google.com/webstore/devconsole. Upload `gods-hand-extension.zip`, which `npm run package` builds.
+
+## Store listing tab
+
+**Name** (from the package): Gods Hand. It is short because Chrome shows it in the "started debugging this browser" bar.
+
+**Summary** (from the package): Lets your AI code editor see, use and debug the browser tabs you switch on.
+
+**Description:**
+
+Your AI editor writes the code, but it can't see what happens in the browser. Gods Hand connects the two.
+
+Switch on a tab, then ask in your editor: "The Save button does nothing on my open tab. Find out why and fix it."
+
+WHAT IT CAN DO
+• Debug: console errors, crashes with stack traces, failed requests with the server's answer, and the error text on screen. It can find what blocks a button and which component draws it.
+• Use the page: click, type, fill in forms, scroll, drag, use shortcuts and check the result.
+• Write: formatted text in Google Docs and other web editors.
+• Play: tunes on on-screen pianos.
+
+SET UP ONCE
+1. Add this extension.
+2. Run this in a terminal (Node.js 20 or newer): npx -y godshand setup
+3. Quit your editor and open it again.
+4. Click the Gods Hand icon on a page and switch it on.
+
+Setup connects VS Code, Cursor, Antigravity, Claude Code, Claude Desktop, Windsurf and Gemini CLI. Other editors that support MCP can be added by hand. The guide that opens after installing has the steps for each one.
+
+YOU STAY IN CONTROL
+• Only the tabs you switch on can be used, plus localhost pages if you leave that setting on.
+• A ring around the icon shows the state of each tab: green means your editor can use it, amber means no editor is connected, red means off.
+• You can let the agent look but not touch, turn off screenshots, and see a list of recent activity.
+
+PRIVACY
+There is no account and no analytics. The extension talks only to a program on your own computer, which passes results to your editor. Your editor may send them to its AI provider.
+
+While a tab is in use, Chrome shows a bar saying that Gods Hand started debugging this browser. This is Chrome's standard notice for extensions that can debug pages.
+
 **Category:** Developer Tools
-**Summary (132 characters max):** Lets your AI code editor see, debug and control the browser tabs you switch on. Works with any editor that supports MCP.
+**Language:** English
+**Store icon:** `extension/icon128.png`
+**Screenshots, in order:** `screenshot-1.png` to `screenshot-5.png`
+**Small promo tile:** `promo-small.png`
+**Homepage URL:** the public address of `docs/index.html` (not hosted yet)
+**Support:** turn on the Support tab in the developer dashboard. The guide and privacy policy send people there.
 
-## Description
+## Privacy tab
 
-Your AI editor writes the code, but it can't see what happens in the browser. GodsHand shows it.
+**Single purpose:** Let the user's own AI code editor view, debug and operate the browser tabs that the user has switched on.
 
-Click the icon on a tab to switch it on, then ask in your editor: "What's the button error on this page?"
+**Permission reasons:**
 
-**It debugs.** Your editor gets console errors, crashes with stack traces, failed requests with the server's response, and the error text on screen. It can inspect a button to find what blocks it and which component draws it. It can also watch while you reproduce a problem.
+- **debugger:** Reads console errors and failed requests, takes screenshots, and sends clicks and keys to tabs that are switched on. These are the main functions, and no other API provides them.
+- **scripting:** Reads the text and controls of tabs that are switched on.
+- **storage:** Keeps settings and, until Chrome closes, the recent activity list.
+- **alarms:** Reconnects to the editor after Chrome puts the extension to sleep.
+- **Host permission (http and https sites):** The user can switch on any website, and a tab they switched on keeps working when it moves to another site. The contents of tabs that are off are not read.
 
-**It acts.** Your editor can click, type, fill in forms, scroll, drag, use shortcuts and play timed notes, with screenshots to check the result.
+**Remote code:** No, I am not using remote code.
 
-**You stay in control.**
-- Only the tabs you switch on, plus localhost pages if you leave that setting on.
-- A ring around the icon shows the state of each tab: green means your editor can use it, amber means no editor is connected, red means off.
-- A look-only mode, separate switches for screenshots, volume and keyboard, and a list of recent activity.
+**Data use:** Tick *Website content*, *User activity* and *Web history* (the address and title of open tabs are checked to show the right status). Pages that the user switches on can hold other kinds of personal information, so also tick *Personally identifiable information*. Tick all three statements at the end.
 
-**Set up once.** Run `npx -y godshand setup` in a terminal. It connects VS Code, Cursor, Antigravity, Windsurf, Claude Code, Claude Desktop and Gemini CLI. Requires Node.js 20 or newer.
+**Privacy policy URL:** the public address of `docs/privacy.html`. Required. It is not hosted yet, because this repository is private.
 
-There is no account. GodsHand talks only to a program on your own computer, which passes results to your editor. Your editor may send them to its AI provider.
+## Test instructions tab
 
-## Single purpose
+1. Install Node.js 20 or newer and an editor that supports MCP, for example VS Code.
+2. Run `npx -y godshand setup` in a terminal, then restart the editor.
+3. Open any website, click the Gods Hand icon and turn on the switch. The ring turns green.
+4. In the editor's agent chat, ask: "Use Gods Hand to tell me what's on my open tab".
 
-Let the user's own AI code editor view, debug and operate browser tabs that the user has switched on.
-
-## Permission reasons
-
-- **debugger:** reads console errors and failed requests, takes screenshots, and sends clicks and keys to tabs that are switched on.
-- **scripting:** reads the text and controls of those tabs.
-- **Host access to http and https sites:** a tab that the user switched on keeps working when it moves to another site. Tabs that are off are never read.
-- **storage:** keeps settings and, until Chrome closes, the recent activity list.
-- **alarms:** reconnects to the editor after Chrome puts the extension to sleep.
-
-## Data use
-
-Handles website content and user activity in tabs that are switched on. It goes only to the GodsHand program on the same computer, over 127.0.0.1. The developer receives nothing. A public privacy policy page stating this is required before publishing.
-
-## Images
-
-`screenshot-1.png` to `screenshot-3.png` (1280x800) and `promo-small.png` (440x280).
+No account or password is needed.

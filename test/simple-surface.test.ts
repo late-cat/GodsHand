@@ -5,10 +5,12 @@ import { describe, expect, it } from "vitest";
 import { DebugCapture } from "../src/extension/debug-capture.js";
 import { notesToEvents, parseKeys } from "../src/input/computer.js";
 import { sequenceStartSchema } from "../src/input/events.js";
+import { fitToKeys, heldKeys, parseTune, pitchName, pitchNumber } from "../src/input/tune.js";
 import { macCommands, windowsCommands } from "../src/keyboard.js";
 import { redactSecrets, redactUrl } from "../src/observation/redaction.js";
+import { contentToHtml } from "../src/observation/write.js";
 import { localExtensionOrigins, unpackedExtensionOrigin } from "../src/security.js";
-import { addToConfig, npxCommand, portableSkill } from "../src/setup.js";
+import { addToConfig, installSkill, npxCommand, portableSkill, refreshSkill } from "../src/setup.js";
 
 describe("keys", () => {
   it("understands the spellings models use", () => {
@@ -37,6 +39,32 @@ describe("keys", () => {
   it("maps shortcuts to each system", () => {
     expect(macCommands({ keys: "cmd+space" })[0]!.args.join(" ")).toContain("key code 49 using {command down}");
     expect(windowsCommands({ keys: "win+d" })[0]!.args.join(" ")).toMatch(/keybd_event\(91,0,1,.*keybd_event\(68,0,0,/);
+  });
+});
+
+describe("written music", () => {
+  it("reads notes, lengths, chords, rests and a second hand", () => {
+    expect([pitchNumber("C4"), pitchNumber("Bb3"), pitchNumber("F♯5"), pitchNumber("H4"), pitchName(61)]).toEqual([60, 58, 78, undefined, "C#4"]);
+    const strikes = parseTune(["C4 | D4:0.5 -:1/2 [C4 E4 G4]:2", "C3:4"], 120);
+    expect(strikes.map(({ at, midi }) => [at, midi])).toEqual([[0, 48], [0, 60], [500, 62], [1000, 60], [1000, 64], [1000, 67]]);
+    expect(strikes.at(-1)!.hold).toBeCloseTo(920);
+    expect(() => parseTune(["C4 X9"], 120)).toThrow(/"X9" is not a note/);
+    expect(() => parseTune(["C E G"], 120)).toThrow(/Include the octave/);
+  });
+
+  it("moves a tune to the octaves a piano has", () => {
+    const keys = new Set(Array.from({ length: 24 }, (_, index) => 48 + index));
+    const fitted = fitToKeys(parseTune(["C6 D6 E6 C5"], 120), keys);
+    expect(fitted).toMatchObject({ octaves: -2, dropped: 0 });
+    expect(fitted.strikes.every(({ midi }) => keys.has(midi))).toBe(true);
+  });
+
+  it("holds chords together and lets a repeated note go before striking it again", () => {
+    const frames = heldKeys(parseTune(["[C4 E4] C4"], 60));
+    expect(frames[0]).toEqual({ at: 0, held: [60, 64] });
+    const again = frames.findIndex(({ at }) => at === 1000);
+    expect(frames[again]!.held).toEqual([60]);
+    expect(frames[again - 1]!.held).not.toContain(60);
   });
 });
 
@@ -95,6 +123,18 @@ describe("setup", () => {
     expect(skill).not.toMatch(/\$ARGUMENTS|allowed-tools|argument-hint|`\/mcp`/);
   });
 
+  it("updates its own /gh but never one the user edited", () => {
+    const folder = mkdtempSync(join(tmpdir(), "gh-"));
+    const file = join(folder, "gh", "SKILL.md");
+    expect(refreshSkill(folder, "v1")).toBe(false);
+    installSkill(folder, "v1");
+    expect(refreshSkill(folder, "v2")).toBe(true);
+    expect(readFileSync(file, "utf8")).toBe("v2");
+    writeFileSync(file, "my own words");
+    expect(refreshSkill(folder, "v3")).toBe(false);
+    expect(readFileSync(file, "utf8")).toBe("my own words");
+  });
+
   it("keeps other servers and refuses files it cannot parse", () => {
     const file = join(mkdtempSync(join(tmpdir(), "gh-")), "mcp.json");
     writeFileSync(file, '{"servers":{"other":{"command":"x"}},"inputs":[]}');
@@ -105,6 +145,12 @@ describe("setup", () => {
     expect(() => addToConfig(file, "servers", { command: "node", args: [] })).toThrow();
     expect(readFileSync(file, "utf8")).toContain("// comment");
   });
+});
+
+it("turns Markdown into formatting and leaves HTML alone", () => {
+  expect(contentToHtml("# Title\n\nSome **bold** and *soft* words\n- one\n- two\n1. first")).toBe("<h1>Title</h1><p>Some <b>bold</b> and <i>soft</i> words</p><ul><li>one</li><li>two</li></ul><ol><li>first</li></ol>");
+  expect(contentToHtml("2 < 3 & 5 * 2 * 1")).toBe("<p>2 &lt; 3 &amp; 5 * 2 * 1</p>");
+  expect(contentToHtml('<p style="color:red">x</p>')).toBe('<p style="color:red">x</p>');
 });
 
 it("redacts credentials from text and addresses", () => {

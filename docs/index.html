@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gods Hand guide</title>
+<meta name="description" content="Install Gods Hand, connect your editor, and let its AI agent see, debug and use the browser tabs you choose.">
+<link rel="icon" href="icon48.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="page">
+<nav aria-label="Sections">
+  <img src="icon128.png" alt="">
+  <a href="#install">Install</a>
+  <a href="#editors">Editors</a>
+  <a href="#use">What to ask for</a>
+  <a href="#control">Staying in control</a>
+  <a href="#update">Updating</a>
+  <a href="#problems">Fixing problems</a>
+  <a href="#limits">Limits</a>
+  <a href="privacy.html">Privacy</a>
+</nav>
+<main>
+<h1>Let your code editor see the browser</h1>
+<p class="lead">Gods Hand connects the AI agent in your editor to the Chrome tabs you choose. It can find out why a page is broken, click and type for you, and write into documents.</p>
+
+<h2 id="install">Install</h2>
+<p>You need Chrome and <a href="https://nodejs.org">Node.js 20 or newer</a>. There is no account to create.</p>
+<ol>
+  <li><strong>Add the extension</strong> from the Chrome Web Store.</li>
+  <li><strong>Connect your editor.</strong> Open a terminal and run:
+    <pre><code>npx -y godshand setup</code></pre>
+    It finds the supported editors on your computer and connects them. Your other settings are kept.</li>
+  <li><strong>Quit your editor completely</strong> and open it again.</li>
+  <li><strong>Switch on a tab.</strong> Click the Gods Hand icon on the page you want to share and turn on the switch. Pages on <code>localhost</code> are on already.</li>
+  <li><strong>Ask for something</strong> in your editor's chat:
+    <blockquote>Use Gods Hand to tell me what's on my open tab</blockquote></li>
+</ol>
+<p>The ring around the icon shows the state of the tab you are looking at:</p>
+<div class="scroll"><table>
+  <tr><td class="state"><span class="ring" style="border-color:var(--on)"></span>Green</td><td>Your editor can use this tab</td></tr>
+  <tr><td class="state"><span class="ring" style="border-color:var(--wait)"></span>Amber</td><td>The tab is on, but no editor is connected</td></tr>
+  <tr><td class="state"><span class="ring" style="border-color:var(--off)"></span>Red</td><td>The tab is off</td></tr>
+</table></div>
+
+<h2 id="editors">Editors</h2>
+<p>To connect just one editor, add its name to the command, for example <code>npx -y godshand setup cursor</code>. Several editors can be connected at the same time.</p>
+<div class="scroll"><table>
+  <tr><th>Editor</th><th>Name</th><th>After setup</th></tr>
+  <tr><td>VS Code</td><td><code>vscode</code></td><td>Restart, then use Agent mode in Copilot Chat</td></tr>
+  <tr><td>Cursor</td><td><code>cursor</code></td><td>Restart. The server is listed in Cursor's MCP settings</td></tr>
+  <tr><td>Antigravity</td><td><code>antigravity</code></td><td>Restart. Setup also installs <code>/gh</code></td></tr>
+  <tr><td>Claude Code</td><td><code>claude-code</code></td><td>Start a new session and type <code>/gh</code></td></tr>
+  <tr><td>Claude Desktop</td><td><code>claude-desktop</code></td><td>Restart</td></tr>
+  <tr><td>Windsurf</td><td><code>windsurf</code></td><td>Restart</td></tr>
+  <tr><td>Gemini CLI</td><td><code>gemini</code></td><td>Start a new session</td></tr>
+</table></div>
+<h3>Any other editor that supports MCP</h3>
+<p>Add this to its MCP settings, then restart it:</p>
+<pre><code>{
+  "mcpServers": {
+    "gods-hand": { "command": "npx", "args": ["-y", "godshand"] }
+  }
+}</code></pre>
+
+<h2 id="use">What to ask for</h2>
+<p>Use your own words. Mention Gods Hand the first time, so that the agent uses it and not a browser of its own. In Claude Code and Antigravity you can start with <code>/gh</code>.</p>
+<div class="scroll"><table>
+  <tr><th>To</th><th>Ask</th></tr>
+  <tr><td>Fix a broken page</td><td>The Save button does nothing on my open tab. Find out why and fix it.</td></tr>
+  <tr><td>Catch an error live</td><td>Watch the tab while I reproduce the problem.</td></tr>
+  <tr><td>Check your work</td><td>Reload the page and make sure there are no errors.</td></tr>
+  <tr><td>Fill in a form</td><td>Fill in this form with sample data, but don't send it.</td></tr>
+  <tr><td>Write a document</td><td>Add a one-page summary of this project to the open Google Doc, with headings.</td></tr>
+  <tr><td>Find one of many</td><td>Play the video called Sorry, by Justin Bieber.</td></tr>
+  <tr><td>Play music</td><td>Play Für Elise on the piano in my open tab.</td></tr>
+</table></div>
+<p>When a page is broken, the agent sees console errors, crashes, failed requests with the server's answer, and the error text on screen. You do not need to paste screenshots.</p>
+
+<h2 id="control">Staying in control</h2>
+<ul>
+  <li><strong>Only the tabs you switch on</strong> can be used. A tab you switched on stays on when it moves to another site. To turn it off, use the same switch, or press <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>G</kbd>.</li>
+  <li><strong>Localhost pages</strong> are shared automatically. You can change that in Settings.</li>
+  <li><strong>Settings</strong> has a switch for clicking and typing, so the agent can look but not touch, and others for screenshots, volume and the keyboard. It also lists recent activity.</li>
+  <li><strong>The computer's keyboard</strong> is off until you allow it, because it lets the agent type in any app.</li>
+</ul>
+<p>While a tab is in use, Chrome shows a bar saying that Gods Hand started debugging this browser. That is Chrome's own notice. <strong>Cancel</strong> on that bar switches the tab off.</p>
+<p>Your editor may ask before each action. That is the editor's setting, and most editors let you always allow the <code>gods-hand</code> server.</p>
+
+<h2 id="update">Updating</h2>
+<p><strong>The server updates when your editor starts.</strong> Quit the editor and open it again to get the newest version. <strong>Chrome updates the extension</strong> by itself. To do it at once, open <code>chrome://extensions</code>, switch on Developer mode and click Update.</p>
+<p>If the two are on different versions for a while, the agent tells you which one needs updating.</p>
+
+<h2 id="problems">Fixing problems</h2>
+<h3>The ring stays amber</h3>
+<p>No editor is connected. Make sure that your editor is open and that you restarted it after setup. Then check that <code>gods-hand</code> is in its list of MCP servers.</p>
+<h3>The ring stays red</h3>
+<p>The tab is off. Click the icon and turn on the switch. Chrome's own pages and the Chrome Web Store cannot be switched on.</p>
+<h3>The agent opens a different browser</h3>
+<p>It chose a tool of its own. Start the request with “Use Gods Hand”.</p>
+<h3>The agent says another editor is running an older version</h3>
+<p>Quit and reopen your other editors, so that they all start the newest server.</p>
+<h3>The setup command is not found</h3>
+<p>Install <a href="https://nodejs.org">Node.js</a>, open a new terminal and run the command again.</p>
+
+<h2 id="limits">Limits</h2>
+<ul>
+  <li>It works on web pages, not on Chrome's own pages, the Chrome Web Store or browser menus.</li>
+  <li>It cannot upload files, and it does not get past “are you human” checks.</li>
+  <li>Buttons and text drawn as a picture, as in many games, can only be used by position, which is slower.</li>
+  <li>Problems that stay on your server appear only as a failed request.</li>
+  <li>An agent can make mistakes, and a web page can contain text meant to mislead it. Watch what it does on sites that hold money or private information.</li>
+</ul>
+
+<footer><p>If something is still wrong, ask on the Support tab of Gods Hand in the Chrome Web Store.</p><a href="privacy.html">Privacy</a></footer>
+</main>
+</div>
+</body>
+</html>

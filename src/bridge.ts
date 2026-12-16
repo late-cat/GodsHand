@@ -44,6 +44,7 @@ const SOCKET_CLOSE_GRACE_MS = 100;
 const MAX_EXPIRED_REQUESTS_PER_CONNECTION = 256;
 const EXPIRED_REQUEST_RETENTION_MS = 60_000;
 const HEARTBEAT_STALE_AFTER_MS = 60_000;
+const NEWER_METHODS: Partial<Record<BridgeMethod, string>> = { write_page: "page.write", play_tune: "page.play" };
 const MAX_DIAGNOSTIC_REASON_LENGTH = 256;
 
 const STDERR_LOGGER: Pick<Console, "info" | "warn"> = {
@@ -65,6 +66,9 @@ export interface BridgeServerOptions {
   extensionWaitMs?: number;
   /** Shared by this user's God's Hand processes. Without it, `/peer` is disabled. */
   peerSecret?: string;
+  /** This build's version. With onYield, a newer process may ask to take over the port. */
+  version?: string;
+  onYield?: () => void;
   logger?: Pick<Console, "info" | "warn">;
 }
 
@@ -106,6 +110,15 @@ export interface BridgeHealth {
   lastCloseReason: string | null;
   lastErrorCode: string | null;
   lastErrorReason: string | null;
+  version?: string;
+}
+
+/** Positive when `a` is newer. A missing version predates version checks. */
+export function compareVersions(a: string | undefined, b: string | undefined): number {
+  const parts = (value: string | undefined): number[] => (value ?? "0").split(/[.-]/).map((part) => Number(part) || 0);
+  const [left, right] = [parts(a), parts(b)];
+  for (let index = 0; index < 3; index += 1) if ((left[index] ?? 0) !== (right[index] ?? 0)) return (left[index] ?? 0) - (right[index] ?? 0);
+  return 0;
 }
 
 export interface BridgeCloseDiagnostic {
@@ -153,6 +166,7 @@ interface ClientConnection {
   originId: string;
   clientId: string | null;
   sessionId: string | null;
+  capabilities: readonly string[];
   helloTimer: NodeJS.Timeout;
   closeTimer: NodeJS.Timeout | null;
   expiredRequests: Map<string, ExpiredRequest>;
@@ -271,6 +285,8 @@ export class BridgeServer {
   private readonly shutdownTimeoutMs: number;
   private readonly extensionWaitMs: number;
   private readonly peerSecret: string | undefined;
+  private readonly version: string | undefined;
+  private readonly onYield: (() => void) | undefined;
   private readonly peers = new Set<WebSocket>();
   private readonly extensionWaiters = new Set<() => void>();
   private disconnectedAtMs = 0;
@@ -329,6 +345,8 @@ export class BridgeServer {
     );
     this.extensionWaitMs = Math.min(Math.max(0, options.extensionWaitMs ?? 0), MAX_TIMEOUT_MS);
     this.peerSecret = options.peerSecret;
+    this.version = options.version;
+    this.onYield = options.onYield;
     this.logger = options.logger ?? STDERR_LOGGER;
 
     this.httpServer = createServer((request, response) => this.handleHttpRequest(request, response));
@@ -543,6 +561,7 @@ export class BridgeServer {
       lastCloseReason: lastClose?.reason ?? null,
       lastErrorCode: lastError?.code ?? null,
       lastErrorReason: lastError?.reason ?? null,
+      ...(this.version === undefined ? {} : { version: this.version }),
     };
   }
 
@@ -643,7 +662,15 @@ export class BridgeServer {
       !connection?.authenticated ||
       connection.socket.readyState !== WebSocket.OPEN
     ) {
-      throw new BridgeRequestError("EXTENSION_NOT_CONNECTED", "The God's Hand Chrome extension is not connected. Open Chrome and check that GodsHand is installed and switched on at chrome://extensions");
+      throw new BridgeRequestError("EXTENSION_NOT_CONNECTED", "The God's Hand Chrome extension is not connected. Open Chrome and check that Gods Hand is installed and switched on at chrome://extensions");
+    }
+    // The store updates the extension later than npm updates this server, and an
+    // extension that meets an unknown request drops the connection.
+    const needed = NEWER_METHODS[method];
+    const missing = needed !== undefined && !connection.capabilities.includes(needed)
+      || (payload as { within?: unknown }).within !== undefined && !connection.capabilities.includes("page.within");
+    if (missing) {
+      throw new BridgeRequestError("EXTENSION_OUTDATED", "This needs a newer Gods Hand extension. Ask the user to update or reload it at chrome://extensions. Until then use page_computer and page_steps");
     }
     const traceId = randomUUID();
     return this.sendRequest(connection, createRequest(method, payload, undefined, traceId));
@@ -702,6 +729,16 @@ export class BridgeServer {
       let payload: unknown;
       if (message.op === "health") payload = this.health();
       else if (message.op === "ping") payload = await this.pingExtension();
+      else if (message.op === "yield") {
+        const yields = this.onYield !== undefined && typeof message.version === "string" && compareVersions(message.version, this.version) > 0;
+        payload = { yields };
+        // Let this answer and any work in progress out first.
+        if (yields) void (async () => {
+          for (let waited = 0; waited < 5_000 && this.pending.size > 0; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          this.onYield?.();
+        })();
+      }
       else {
         // Re-read through the normal protocol parser so a peer gets no looser validation.
         const request = parseBridgeMessage(JSON.stringify({ kind: "request", id: randomUUID(), method: message.method, payload: message.payload }));
@@ -835,6 +872,7 @@ export class BridgeServer {
       originId,
       clientId: null,
       sessionId: null,
+      capabilities: [],
       helloTimer: setTimeout(() => {
         if (!connection.authenticated) {
           this.closeConnection(connection, 1008, "hello required");
@@ -926,6 +964,7 @@ export class BridgeServer {
       connection.authenticated = true;
       connection.clientId = connection.originId;
       connection.sessionId = randomUUID();
+      connection.capabilities = request.payload.capabilities;
       this.activeConnection = connection;
       if (this.connectedAt !== null) this.reconnectCount += 1;
       this.connectedAt = diagnosticTimestamp();

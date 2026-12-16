@@ -23,13 +23,14 @@ import type {
 } from "../observation/types.js";
 import { AGENT_REQUEST_TIMEOUTS, BRIDGE_REQUEST_TIMEOUTS, type AgentRequestTimeoutMethod } from "../timeouts.js";
 import { ACTIVITY_KEY, readSettings, type Activity } from "./settings.js";
+import { fitToKeys, heldKeys, parseTune, pitchName } from "../input/tune.js";
 import { TabGate } from "./tab-gate.js";
 import { OperationDeadline } from "../deadline.js";
 import { RequestContext, requestStage } from "./request-context.js";
 import { inspectCode } from "./inspect.js";
 import { ComputerTool } from "./computer.js";
 import { showAccess, type TabAccess } from "./icon.js";
-import { DebugCapture } from "./debug-capture.js";
+import { DebugCapture, isAdHost } from "./debug-capture.js";
 import { isLocalUrl, TabSessionManager } from "./session-manager.js";
 import { InputSequenceRunner, type InputContext } from "./input-runner.js";
 import type { KeyPressRequest } from "../input/events.js";
@@ -44,6 +45,7 @@ const MAX_RECONNECT_DELAY_MS = 5_000;
 const MAX_QUICK_RECONNECTS = 60;
 const HEARTBEAT_INTERVAL_MS = 20_000;
 const AGENT_CONNECTION_TIMEOUT_MS = 10_000;
+const FRAME_PATIENCE_MS = 800;
 
 interface AgentConnection {
   port: chrome.runtime.Port;
@@ -82,6 +84,9 @@ let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let authBlocked = false;
 let transportGeneration = 0;
 let debuggerController: DebuggerController | null = null;
+/** Set when the files on disk are newer than this running worker, as after a rebuild. */
+let outdated = false;
+const RELOAD_NEEDED = { message: "The Gods Hand extension was updated. Ask the user to click the reload arrow on it at chrome://extensions, then switch the tab on again", code: "EXTENSION_RELOAD_NEEDED" };
 
 const agentConnections = new Map<string, AgentConnection>();
 const pendingAgentRequests = new Map<string, PendingAgentRequest>();
@@ -131,7 +136,7 @@ const computer = new ComputerTool({
       const status = await inputRunner.status(sequenceId, tabId) as unknown as Record<string, unknown>;
       const state = String(status.state ?? status.status);
       if (!["queued", "preparing", "running"].includes(state)) {
-        if (state !== "completed") throw Object.assign(new Error(`Playing stopped early (${state})`), { code: "PLAY_INTERRUPTED", inputMayHaveBeenDispatched: true });
+        if (state !== "completed") throw Object.assign(new Error(`Playing stopped early: ${(status.error as { code?: string } | undefined)?.code ?? state} at ${String(status.stage)}`), { code: "PLAY_INTERRUPTED", inputMayHaveBeenDispatched: true });
         return { played: events.length / 2, durationMs: events.at(-1)?.atMs ?? 0 };
       }
       await context.run("computer.play", () => new Promise((resolve) => setTimeout(resolve, 50)));
@@ -146,7 +151,24 @@ const computer = new ComputerTool({
     await scheduleAgentRequest(agent, "act_logical", { actionId: crypto.randomUUID(), ref: node.ref, kind: "select", value: request.text }, context);
     return node.name;
   },
-  openedTabs: (tabId) => adoptOpenedTabs(tabId),
+  openedTabs: (tabId, since) => adoptOpenedTabs(tabId, since),
+  noteLink: async (tabId, at, context) => {
+    const { href, newTab } = await scheduleAgentRequest(await currentAgent(tabId, 0, context), "link_at", at, context) as { href: string | null; newTab?: boolean };
+    if (href) clickedLinks.set(tabId, { href, newTab: newTab === true }); else clickedLinks.delete(tabId);
+  },
+  quiet: (tabId, since) => debugCapture.quiet(tabId, since),
+  describe: async (tabId, context) => {
+    const tab = await chrome.tabs.get(tabId);
+    const agent = await currentAgent(tabId, 0, context);
+    const [focus, problems] = await Promise.all([
+      scheduleAgentRequest(agent, "focus_info", {}, context), scheduleAgentRequest(agent, "page_problems", {}, context),
+    ]) as unknown as [{ kind: string; name: string }, { visibleErrors: Array<{ text: string }> }];
+    return {
+      title: (tab.title ?? "").slice(0, 120), url: redactUrl(tab.url ?? ""),
+      ...(focus.name ? { cursorIn: focus.name } : {}),
+      ...(problems.visibleErrors.length ? { messages: problems.visibleErrors.slice(0, 4).map(({ text }) => text.slice(0, 160)) } : {}),
+    };
+  },
   focused: async (tabId, context) => await scheduleAgentRequest(await currentAgent(tabId, 0, context), "focus_info", {}, context) as { kind: string; name: string },
   screenshotsAllowed: async () => (await readSettings()).screenshotsEnabled,
 });
@@ -212,9 +234,19 @@ function inputOptions(context?: RequestContext) {
   return context ? { deadline: context.deadline, signal: context.signal } : {};
 }
 
+/**
+ * Chrome calls a tab "loading" until every advert in it has finished, which may be
+ * never. The page is usable as soon as its own document answers.
+ */
+async function settleDocument(tabId: number, context?: RequestContext): Promise<void> {
+  if (!navigatingTabs.has(tabId)) return;
+  await currentAgent(tabId, 0, context);
+  navigatingTabs.delete(tabId);
+}
+
 async function attachAuthorizedInput(tabId: number, context?: RequestContext): Promise<void> {
   await resolveSessionTab(tabId, context);
-  if (navigatingTabs.has(tabId)) throw Object.assign(new Error("Wait for the target document to finish navigation"), { code: "TAB_NAVIGATING", stage: "input.tab", inputMayHaveBeenDispatched: false });
+  await settleDocument(tabId, context);
   await getDebuggerController().attach(tabId, inputOptions(context));
   // A user takeover may have occurred while physical attachment was pending.
   await resolveSessionTab(tabId, context);
@@ -253,7 +285,8 @@ async function validateInputContext(context: InputContext): Promise<void> {
 async function resolveInputContext(requestedTabId?: number, context?: RequestContext): Promise<InputContext> {
   const tabId = await resolveSessionTab(requestedTabId, context);
   const tab = await stage(context, "input.tab", () => chrome.tabs.get(tabId));
-  if (tab.discarded || tab.frozen || navigatingTabs.has(tabId)) throw Object.assign(new Error("Resume the target tab and wait for navigation to finish"), { code: "TAB_SUSPENDED", stage: "input.tab", inputMayHaveBeenDispatched: false });
+  await settleDocument(tabId, context);
+  if (tab.discarded || tab.frozen) throw Object.assign(new Error("Resume the target tab and wait for navigation to finish"), { code: "TAB_SUSPENDED", stage: "input.tab", inputMayHaveBeenDispatched: false });
   const agent = await currentAgent(tabId, 0, context);
   const epoch = inputEpoch(tabId);
   if (!agent.documentId || !epoch) throw Object.assign(new Error("No current input document"), { code: "DOCUMENT_ID_UNAVAILABLE", stage: "input.document" });
@@ -389,11 +422,17 @@ function closeAgentsForTab(tabId: number): void {
 
 async function ensureAgents(tabId: number, context?: RequestContext, frameId?: number): Promise<chrome.scripting.InjectionResult[]> {
   await resolveSessionTab(tabId, context);
+  const inject = (frameIds: number[] | undefined, injectImmediately: boolean) => chrome.scripting.executeScript({
+    target: frameIds === undefined ? { tabId, allFrames: true } : { tabId, frameIds }, files: ["page-agent.js"], injectImmediately,
+  });
   try {
-    return await stage(context, "agent.inject", () => chrome.scripting.executeScript({
-      target: frameId === undefined ? { tabId, allFrames: true } : { tabId, frameIds: [frameId] },
-      files: ["page-agent.js"],
-    }));
+    return await stage(context, "agent.inject", async () => {
+      // Chrome normally waits until a frame has loaded, and adverts may never do that.
+      // The page itself comes first; the frames inside it get a moment to join.
+      const main = await Promise.race([inject([frameId ?? 0], false), new Promise<undefined>((resolve) => setTimeout(resolve, 2_500))]) ?? await inject([frameId ?? 0], true);
+      if (frameId === undefined) await Promise.race([inject(undefined, true).catch(() => undefined), new Promise((resolve) => setTimeout(resolve, FRAME_PATIENCE_MS))]);
+      return main;
+    });
   } catch (error) {
     if (requestStage(error)) throw error;
     throw Object.assign(new Error("Page injection failed; refresh the target or enable it again"), { code: "PAGE_INJECTION_FAILED", stage: "agent.inject" });
@@ -431,6 +470,7 @@ async function currentAgent(tabId: number, frameId: number, context?: RequestCon
   const documentId = injected.find((result) => result.frameId === frameId)?.documentId;
   if (!documentId) throw Object.assign(new Error("Current Chrome document identity is unavailable"), { code: "DOCUMENT_ID_UNAVAILABLE", stage: "agent.ready" });
   const found = (await waitForAgents(tabId, frameId, documentId, context)).find((agent) => agent.documentId === documentId);
+  if (!found && outdated) throw Object.assign(new Error(RELOAD_NEEDED.message), { code: RELOAD_NEEDED.code, stage: "agent.ready" });
   if (!found) throw Object.assign(new Error("No ready page agent for this frame"), { code: "NO_PAGE_AGENT", stage: "agent.ready" });
   assertAgent(found, context);
   return found;
@@ -491,9 +531,10 @@ async function collectFromAgents(
 ): Promise<ObservationEnvelope[]> {
   await ensureAgents(tabId, context, frameId);
   const connections = await waitForAgents(tabId, frameId, undefined, context);
-  if (connections.length === 0) throw new Error("NO_PAGE_AGENT");
+  if (connections.length === 0) throw Object.assign(new Error(outdated ? RELOAD_NEEDED.message : "The page did not respond. Reload it and try again"), { code: outdated ? RELOAD_NEEDED.code : "NO_PAGE_AGENT" });
   const results = await Promise.allSettled(connections.map(async (connection) => {
-    const result = await scheduleAgentRequest(connection, method, payload, context);
+    const answer = scheduleAgentRequest(connection, method, payload, context);
+    const result = await (connection.frameId === 0 || frameId !== undefined ? answer : Promise.race([answer, new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("FRAME_TOO_SLOW")), FRAME_PATIENCE_MS))]));
     const snapshot = (result.snapshot ?? result.matches) as SemanticSnapshot;
     if (!snapshot || typeof snapshot !== "object") throw new Error("INVALID_AGENT_SNAPSHOT");
     return decorateSnapshot(connection, snapshot);
@@ -697,7 +738,8 @@ async function waitPage(payload: WaitRequest, context?: RequestContext): Promise
 function getDebuggerController(): DebuggerController {
   if (!chrome.debugger) throw new CdpInputError("CDP_PERMISSION_REQUIRED", "Chrome debugger permission is unavailable");
   debuggerController ??= new DebuggerController({ onEvent: (tabId, method, params) => {
-    debugCapture.handle(tabId, method, params);
+    debugCapture.handle(tabId, method, params, siteOf);
+    if (method === "Page.windowOpen" && params.userGesture === true && tabGate.isBusy(tabId)) windowOpens.set(tabId, (windowOpens.get(tabId) ?? 0) + 1);
     if (method === "Runtime.executionContextsCleared" && !findAgent(tabId, 0)) documentReplaced(tabId);
   }, onDetach: ({ tabId, reason, controllerInitiated }) => {
     debugCapture.stop(tabId);
@@ -720,7 +762,7 @@ async function sessionStatus(requestedTabId?: number, context?: RequestContext):
     debuggerAttached: tabId !== null && debuggerController?.isAttached(tabId) === true,
     nativeInput: tabId === null ? null : debuggerController?.getHeldState(tabId) ?? { keys: 0, buttons: 0, uncertain: false },
     lastDebuggerDetach: tabId === null ? null : lastDetaches.get(tabId) ?? null,
-    agentVersion: 5,
+    agentVersion: 6,
     inputBusy: tabId !== null && inputRunner.isTabBusy(tabId),
   };
 }
@@ -812,6 +854,7 @@ async function debugRead(payload: Phase5Payloads["debug_read"], context: Request
   try {
     await getDebuggerController().attach(tabId, inputOptions(context));
     await debugCapture.start(tabId);
+    debugCapture.setSite(tabId, siteOf(tab.url));
   } catch (error) {
     throw Object.assign(new Error(`Chrome could not open its debugger on this tab (${errorCode(error)}). If the page shows a Chrome error, the dev server is probably not running; otherwise close DevTools extensions using this tab and retry`), { code: "DEBUG_ATTACH_FAILED", stage: "debug.attach" });
   }
@@ -836,7 +879,7 @@ async function debugRead(payload: Phase5Payloads["debug_read"], context: Request
     ? await currentAgent(tabId, 0, context).then((agent) => scheduleAgentRequest(agent, "page_facts", {}, context)).catch(() => ({} as Record<string, unknown>)) : {};
   return {
     tab: { tabId, title: (current.title ?? "").slice(0, 200), url: redactUrl(current.url ?? ""), status: current.status, userIsViewing: current.active },
-    ...debugCapture.read(tabId, payload),
+    ...(debugCapture.setSite(tabId, siteOf(current.url)), debugCapture.read(tabId, payload)),
     ...(newIssue === undefined ? {} : { newIssueWhileWaiting: newIssue }),
     page,
     ...(wanted.has("requests") ? { requests: debugCapture.requests(tabId) } : {}),
@@ -858,7 +901,14 @@ async function settleNavigation(tabId: number, context: RequestContext, begin: (
     const done = (updated: number, change: { status?: string }): void => { if (updated === tabId && change.status === "complete") finish(); };
     // In-page route changes may never report a load, and slow pages are still worth looking at.
     const timer = setTimeout(() => finish(), 15_000);
-    const watch = setInterval(() => { if (debugCapture.dialog(tabId)) finish(); }, 200);
+    const startedAt = Date.now();
+    const watch = setInterval(() => {
+      if (debugCapture.dialog(tabId)) { finish(); return; }
+      // Enough of a wait for a page whose adverts keep it "loading".
+      if (Date.now() - startedAt < 3_000) return;
+      void chrome.scripting.executeScript({ target: { tabId }, func: () => document.readyState, injectImmediately: true })
+        .then(([frame]) => { if (frame?.result === "interactive") finish(); }).catch(() => undefined);
+    }, 200);
     chrome.tabs.onUpdated.addListener(done);
     context.signal.addEventListener("abort", () => finish(new Error("Navigation was cancelled")), { once: true });
     begin().catch(finish);
@@ -875,7 +925,7 @@ async function navigateTab(tabId: number, request: Phase5Payloads["computer"], c
   catch { throw Object.assign(new Error("navigate needs a valid url"), { code: "INVALID_INPUT" }); }
   if (!/^https?:$/.test(target.protocol)) throw Object.assign(new Error("Only http and https pages can be opened"), { code: "INVALID_INPUT" });
   if (sessions.get(tabId)?.scope !== "tab" && !isLocalUrl(target.href)) {
-    throw Object.assign(new Error("This localhost tab was switched on automatically, so it can only open local pages. Ask the user to click the GodsHand icon on it and switch it on to go further"), { code: "ORIGIN_NOT_ALLOWED" });
+    throw Object.assign(new Error("This localhost tab was switched on automatically, so it can only open local pages. Ask the user to click the Gods Hand icon on it and switch it on to go further"), { code: "ORIGIN_NOT_ALLOWED" });
   }
   await settleNavigation(tabId, context, () => chrome.tabs.update(tabId, { url: target.href }));
 }
@@ -886,6 +936,19 @@ interface PageNode { ref: string; name: string; role: string; actions: string[] 
 function splitRef(value: string): { frameId: number; ref: string } {
   const match = /^f(\d+)\/(.+)$/.exec(value);
   return match ? { frameId: Number(match[1]), ref: match[2]! } : { frameId: 0, ref: value };
+}
+
+/** Lets a wrong guess be corrected at once instead of by looking around. */
+async function similarNames(tabId: number, wanted: string, kind: "click" | "fill" | "select", context: RequestContext): Promise<string> {
+  const words = wanted.split(/[^\p{L}\p{N}]+/u).filter((word) => word.length > 1);
+  const frames = await collectFromAgents(tabId, undefined, "observe", { limit: 400, includeOffscreen: false }, context).catch(() => []);
+  const names = frames.flatMap(({ snapshot }) => snapshot.nodes).filter((node) => node.actions.includes(kind) && node.name && !node.name.startsWith("<"))
+    .map((node) => ({ name: node.name.slice(0, 40), score: words.filter((word) => node.name.toLowerCase().includes(word)).length }))
+    .sort((a, b) => b.score - a.score);
+  const close = names.filter(({ score }) => score > 0);
+  const shown = [...new Set((close.length ? close : names).map(({ name }) => name))].slice(0, 12);
+  // Error messages cross the bridge with a limit of 256 characters.
+  return shown.length ? `${close.length ? "Similar" : "Available"}: ${shown.join(" | ")}`.slice(0, 170) : "Take a screenshot and use a coordinate";
 }
 
 async function resolveTarget(tabId: number, request: Phase5Payloads["computer"], kind: "click" | "fill" | "select", context: RequestContext): Promise<{ agent: AgentConnection; node: PageNode }> {
@@ -903,12 +966,23 @@ async function resolveTarget(tabId: number, request: Phase5Payloads["computer"],
     const name = node.name.trim().toLowerCase();
     return (name === wanted ? 0 : name.startsWith(wanted) ? 2 : name.includes(wanted) ? 4 : 6) + (node.state.visible ? 0 : 1);
   };
-  candidates.sort((a, b) => rank(a) - rank(b));
+  const distance = new Map<object, number>();
+  if (request.within !== undefined) {
+    for (const frameId of new Set(candidates.map((candidate) => candidate.frameId))) {
+      const inFrame = candidates.filter((candidate) => candidate.frameId === frameId);
+      const near = await scheduleAgentRequest(await currentAgent(tabId, frameId, context), "nearby", { refs: inFrame.map(({ node }) => node.ref), within: request.within }, context).catch(() => ({ distance: {} })) as { distance: Record<string, number> };
+      for (const candidate of inFrame) if (near.distance[candidate.node.ref] !== undefined) distance.set(candidate, near.distance[candidate.node.ref]!);
+    }
+    candidates.splice(0, candidates.length, ...candidates.filter((candidate) => distance.has(candidate)));
+    if (candidates.length === 0) throw Object.assign(new Error(`No "${request.target}" was found near the words "${request.within.slice(0, 80)}". Check the words with page_read, or scroll to it first`), { code: "TARGET_NOT_FOUND", inputMayHaveBeenDispatched: false });
+  }
+  const order = (a: (typeof candidates)[number], b: (typeof candidates)[number]): number => (distance.get(a) ?? 0) - (distance.get(b) ?? 0) || rank(a) - rank(b);
+  candidates.sort(order);
   const [best, next] = candidates;
-  if (!best) throw Object.assign(new Error(`Nothing named "${request.target}" can be used with ${request.action}. Take a screenshot and use a coordinate`), { code: "TARGET_NOT_FOUND", inputMayHaveBeenDispatched: false });
-  if (next && rank(next) === rank(best)) {
-    const same = candidates.filter((candidate) => rank(candidate) === rank(best)).slice(0, 5);
-    throw Object.assign(new Error(`${same.length} matches; use one ref: ${same.map(({ frameId, node }) => `${frameId ? `f${frameId}/` : ""}${node.ref} (${node.role} ${node.name.slice(0, 30)})`).join(", ")}`), { code: "AMBIGUOUS_TARGET", inputMayHaveBeenDispatched: false });
+  if (!best) throw Object.assign(new Error(`Nothing named "${request.target}" is on the page for ${request.action}. ${await similarNames(tabId, wanted, kind, context)}`), { code: "TARGET_NOT_FOUND", inputMayHaveBeenDispatched: false });
+  if (next && order(best, next) === 0) {
+    const same = candidates.filter((candidate) => order(best, candidate) === 0).slice(0, 4);
+    throw Object.assign(new Error(`${same.length} matches. Add within with words next to the right one, or use a ref: ${same.map(({ frameId, node }) => `${frameId ? `f${frameId}/` : ""}${node.ref} (${node.role} ${node.name.slice(0, 30)})`).join(", ")}`), { code: "AMBIGUOUS_TARGET", inputMayHaveBeenDispatched: false });
   }
   return { agent: await currentAgent(tabId, best.frameId, context), node: best.node };
 }
@@ -959,24 +1033,60 @@ async function locateTarget(tabId: number, request: Phase5Payloads["computer"], 
   return { x: plan.x + offset.x, y: plan.y + offset.y, name: node.name };
 }
 
-const openedBy = new Map<number, number[]>();
+/**
+ * Chrome names the tab in front as the opener, even when a page behind it opened the new one.
+ * So new tabs are matched to the page that reported opening a window, not to their opener.
+ */
+const windowOpens = new Map<number, number>();
+let newTabs: Array<{ id: number; opener: number; at: number }> = [];
 chrome.tabs.onCreated.addListener((tab) => {
-  if (tab.id !== undefined && tab.openerTabId !== undefined && tabGate.isBusy(tab.openerTabId)) openedBy.set(tab.openerTabId, [...openedBy.get(tab.openerTabId) ?? [], tab.id]);
+  if (tab.id === undefined || tab.openerTabId === undefined) return;
+  newTabs = [...newTabs.filter(({ at }) => Date.now() - at < 5_000), { id: tab.id, opener: tab.openerTabId, at: Date.now() }];
 });
 
 /** A link the agent clicked may open a tab; without access to it the task would stop there. */
-async function adoptOpenedTabs(tabId: number): Promise<number[]> {
-  const opened = openedBy.get(tabId) ?? [];
-  openedBy.delete(tabId);
+const clickedLinks = new Map<number, { href: string; newTab: boolean }>();
+
+/** The part of an address one organisation owns, near enough: shop.example.co.uk and example.co.uk match. */
+function siteOf(url: string | undefined | null): string {
+  try {
+    const { hostname } = new URL(url ?? "");
+    if (/^[\d.]+$/.test(hostname) || !hostname.includes(".")) return hostname;
+    const parts = hostname.split(".");
+    return parts.slice(/^(co|com|org|net|gov|ac|edu)$/.test(parts.at(-2)!) && parts.at(-1)!.length === 2 ? -3 : -2).join(".");
+  } catch { return ""; }
+}
+
+async function adoptOpenedTabs(tabId: number, since: number): Promise<{ usable: number[]; ignored: string[] }> {
+  const own = siteOf((await chrome.tabs.get(tabId).catch(() => undefined))?.url);
+  let front = tabId;
+  const link = clickedLinks.get(tabId);
+  const promised = siteOf(link?.href);
+  // Chrome can announce the tab after the click has already finished.
+  const expected = Math.max(windowOpens.get(tabId) ?? 0, link?.newTab ? 1 : 0);
+  windowOpens.delete(tabId);
+  const mine = () => newTabs.filter(({ opener, at }) => at >= since && (opener === tabId || expected > 0));
+  for (let attempt = 0; attempt < 20 && mine().length < expected; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  clickedLinks.delete(tabId);
+  const ignored: string[] = [];
+  const opened = mine();
+  newTabs = newTabs.filter((tab) => !opened.includes(tab));
   const scope = sessions.get(tabId)?.scope;
   const usable: number[] = [];
-  for (const id of opened) {
+  for (const { id, opener } of opened) {
     let tab = await chrome.tabs.get(id).catch(() => undefined);
     for (let attempt = 0; attempt < 20 && tab && !/^https?:/.test(tab.url ?? ""); attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 100));
       tab = await chrome.tabs.get(id).catch(() => undefined);
     }
-    if (!tab || !scope || !/^https?:/.test(tab.url ?? "") || (scope === "local" && !isLocalUrl(tab.url))) continue;
+    if (!tab) continue;
+    const site = siteOf(tab.url);
+    if (opener !== tabId) front = opener;
+    // A page may open anything when clicked. Follow only what the click was for.
+    if (!scope || !/^https?:/.test(tab.url ?? "") || (scope === "local" && !isLocalUrl(tab.url)) || (site !== own && site !== promised)) {
+      ignored.push(site || "an empty page");
+      continue;
+    }
     await sessions.enable(id, scope);
     await sessions.select(id);
     usable.push(id);
@@ -984,15 +1094,18 @@ async function adoptOpenedTabs(tabId: number): Promise<number[]> {
   if (usable[0] !== undefined) {
     await getDebuggerController().attach(usable[0]);
     await debugCapture.start(usable[0]);
+  } else if (ignored.length > 0) {
+    // Pop-ups open in front; put the user's page back.
+    await chrome.tabs.update(front, { active: true }).catch(() => undefined);
   }
-  return usable;
+  return { usable, ignored };
 }
 
 async function inspectPage(payload: Phase5Payloads["page_inspect"], context: RequestContext): Promise<Record<string, unknown>> {
   const tabId = await debugTarget(payload.tabId, context);
   await getDebuggerController().attach(tabId, inputOptions(context));
   await debugCapture.start(tabId);
-  const { agent, node } = await resolveTarget(tabId, { action: "left_click", target: payload.target, ref: payload.ref }, "click", context);
+  const { agent, node } = await resolveTarget(tabId, { action: "left_click", target: payload.target, ref: payload.ref, within: payload.within }, "click", context);
   const { point, worksAlone, ...facts } = await scheduleAgentRequest(agent, "element_inspect", { ref: node.ref }, context) as { point: { x: number; y: number }; worksAlone: boolean };
   const query = (method: string, params?: Record<string, unknown>): Promise<unknown> => getDebuggerController().query(tabId, method, params, inputOptions(context));
   let code: Record<string, unknown>;
@@ -1008,25 +1121,40 @@ async function inspectPage(payload: Phase5Payloads["page_inspect"], context: Req
   return { tabId, name: node.name, ...facts, code, untrustedContent: true };
 }
 
+/** Structure and table cells: their words are in the text already, and they crowd out the buttons. */
+const QUIET_ROLES = new Set(["generic", "presentation", "none", "row", "gridcell", "cell", "columnheader", "rowheader", "grid", "region", "article", "tabpanel", "group"]);
+
 async function readPage(payload: Phase5Payloads["read_page"], context: RequestContext): Promise<Record<string, unknown>> {
   const tabId = await debugTarget(payload.tabId, context);
-  const limit = payload.limit ?? 100;
-  const frames = await collectFromAgents(tabId, undefined, "observe", { limit, includeOffscreen: true, includeValues: true, ...(payload.query === undefined ? {} : { query: payload.query }) }, context);
+  const limit = payload.limit ?? 60;
+  // Without a query the caller wants the gist: what is on screen and has a name.
+  const everything = payload.query !== undefined;
+  const frames = await collectFromAgents(tabId, undefined, "observe", { limit: everything ? limit : 400, includeOffscreen: everything, includeValues: true, ...(payload.query === undefined ? {} : { query: payload.query }) }, context);
   await computer.recall();
   const scale = computer.scale(tabId);
-  const controls = frames.flatMap(({ frame, snapshot }) => snapshot.nodes.map((node) => {
+  const controls = frames.flatMap(({ frame, snapshot }) => snapshot.nodes.filter((node) => !node.name.startsWith("<") && (everything || ((node.name || node.value) && !QUIET_ROLES.has(node.role)))).map((node) => {
     const flags = [!node.state.enabled && "disabled", node.state.checked && "checked", node.state.selected && "selected", node.state.expanded && "expanded", node.state.focused && "focused", !node.state.visible && "offscreen"].filter(Boolean);
     const at = node.rect && frame.frameId === 0 && node.state.visible ? ` @${Math.round((node.rect.x + node.rect.width / 2) * scale)},${Math.round((node.rect.y + node.rect.height / 2) * scale)}` : "";
     return `${frame.frameId ? `f${frame.frameId}/` : ""}${node.ref} ${node.role} ${JSON.stringify(node.name.slice(0, 100))}${node.value ? ` = ${JSON.stringify(node.value.slice(0, 100))}` : ""}${flags.length ? ` [${flags.join(",")}]` : ""}${at}`;
   })).slice(0, limit);
   const main = frames.find(({ frame }) => frame.frameId === 0) ?? frames[0]!;
-  const text = payload.text === false || payload.query !== undefined ? undefined
-    : String((await scheduleAgentRequest(await currentAgent(tabId, 0, context), "page_text", {}, context)).text ?? "");
+  const page = payload.text === false || everything ? undefined
+    : await scheduleAgentRequest(await currentAgent(tabId, 0, context), "page_text", {}, context) as unknown as { text: string; document: boolean };
+  // Labs, players and checkouts often live entirely inside an embedded frame.
+  const inside = page === undefined || page.document ? [] : await Promise.all([...agentConnections.values()].filter((agent) => agent.ready && agent.tabId === tabId && agent.frameId !== 0 && !isAdHost(agent.url)).slice(0, 12).map(async (agent) => {
+    const none = { text: "", area: 0 };
+    const answer = scheduleAgentRequest(agent, "page_text", {}, context) as Promise<unknown> as Promise<typeof none>;
+    const { text: words, area } = await Promise.race([answer, new Promise<typeof none>((resolve) => setTimeout(() => resolve(none), FRAME_PATIENCE_MS))]).catch(() => none);
+    return area > 40_000 && words.length > 20 ? words : "";
+  }));
+  const text = page === undefined ? undefined : [page.text.slice(0, inside.some(Boolean) ? 1_500 : undefined), ...inside.filter(Boolean).map((words) => `[Inside an embedded frame]\n${words}`)].join("\n\n");
+  // A document's own words matter more than the editor's menus.
+  if (page?.document) controls.splice(15);
   return {
     tabId, title: main.snapshot.title, url: redactUrl(main.snapshot.url),
     controls: controls.join("\n"),
-    ...(frames.some(({ snapshot }) => snapshot.omittedNodeCount > 0) ? { more: "Some controls are not listed; narrow with query" } : {}),
-    ...(text === undefined ? {} : { text: text.length > 4_000 ? `${text.slice(0, 4_000)}…` : text }),
+    ...(page?.document || frames.some(({ snapshot }) => snapshot.omittedNodeCount > 0) ? { more: "Some controls are not listed; narrow with query" } : {}),
+    ...(text === undefined ? {} : { text: text.length > 5_000 ? `${text.slice(0, 5_000)}…` : text }),
     untrustedContent: true,
   };
 }
@@ -1037,7 +1165,7 @@ async function openTab(payload: Phase5Payloads["computer"], context: RequestCont
   const opener = await resolveSessionTab(undefined, context);
   const scope = sessions.get(opener)?.scope ?? "local";
   if (!/^https?:\/\//i.test(payload.url ?? "")) throw Object.assign(new Error("open_tab needs a full http or https url"), { code: "INVALID_INPUT" });
-  if (scope !== "tab" && !isLocalUrl(payload.url)) throw Object.assign(new Error("Only local pages can be opened until the user switches this tab on with the GodsHand icon"), { code: "ORIGIN_NOT_ALLOWED" });
+  if (scope !== "tab" && !isLocalUrl(payload.url)) throw Object.assign(new Error("Only local pages can be opened until the user switches this tab on with the Gods Hand icon"), { code: "ORIGIN_NOT_ALLOWED" });
   let opened: number | undefined;
   const tab = await chrome.tabs.create({ url: payload.url!, openerTabId: opener });
   opened = tab.id!;
@@ -1061,6 +1189,114 @@ async function closeTab(payload: Phase5Payloads["computer"], context: RequestCon
   return { status: "ok", action: "close_tab", selectedTabId: sessions.selectedTabId };
 }
 
+/** Finds the piano on the page and plays written music on it, chords included. */
+async function playTune(payload: Phase5Payloads["play_tune"], context: RequestContext): Promise<Record<string, unknown>> {
+  const music = parseTune([payload.tune, ...(payload.bass === undefined ? [] : [payload.bass])], payload.bpm ?? 120);
+  const tabId = await debugTarget(payload.tabId, context);
+  await attachAuthorizedInput(tabId, context);
+  await debugCapture.start(tabId);
+  // The debugging bar may still be sliding in and moving the keys.
+  await computer.run(tabId, { action: "cursor_position" }, context);
+  type Offer = { keys: Array<{ midi: number; x: number; y: number }>; coveredBy?: string; canvas: boolean };
+  // The piano may be embedded from another site, so ask every frame and take the fullest one.
+  await ensureAgents(tabId, context);
+  const offers = await Promise.all((await waitForAgents(tabId, undefined, undefined, context)).filter((candidate) => candidate.frameId === 0 || !isAdHost(candidate.url)).map(async (candidate) => {
+    const answer = scheduleAgentRequest(candidate, "piano_keys", {}, context) as Promise<unknown> as Promise<Offer>;
+    const none: Offer = { keys: [], canvas: false };
+    return { agent: candidate, ...await Promise.race([answer, new Promise<Offer>((resolve) => setTimeout(() => resolve(none), candidate.frameId === 0 ? 5_000 : 2_000))]).catch(() => none) };
+  }));
+  offers.sort((a, b) => b.keys.length - a.keys.length);
+  const { agent, keys } = offers[0] ?? { agent: await currentAgent(tabId, 0, context), keys: [] as Offer["keys"] };
+  if (keys.length < 5) {
+    const coveredBy = offers.find((offer) => offer.coveredBy)?.coveredBy;
+    throw Object.assign(new Error(coveredBy ? `The piano is covered by "${coveredBy}". Close that first, then play again`
+      : offers.some((offer) => offer.canvas) ? "This piano is drawn as a picture, so its keys cannot be found by name. Take a screenshot and use page_computer with action play and coordinates"
+        : "No piano was found on this page. If it is further down or still loading, scroll to it and try again"), { code: coveredBy ? "PIANO_COVERED" : "PIANO_NOT_FOUND", inputMayHaveBeenDispatched: false });
+  }
+  if (agent.frameId !== 0) {
+    const offset = await steadyFrameOffset(agent, context);
+    for (const key of keys) { key.x += offset.x; key.y += offset.y; }
+  }
+  const at = new Map(keys.map((key) => [key.midi, key]));
+  const { strikes, octaves, dropped } = fitToKeys(music, new Set(at.keys()));
+  const frames = heldKeys(strikes).map(({ at: time, held }) => ({ at: time, points: held.slice(-10).map((midi) => ({ id: midi, x: at.get(midi)!.x, y: at.get(midi)!.y })) }));
+  const seen = new Set<number>();
+  // Checked a few times early on, while keys are down; it must not disturb the timing.
+  const checks = new Set(frames.flatMap(({ points }, index) => (points.length > 0 ? [index] : [])).slice(0, 6));
+  const { worstLateMs } = await tabGate.exclusive(tabId, () => getDebuggerController().touchTimeline(tabId, frames, {
+    ...inputOptions(context),
+    onFrame: async (index) => {
+      if (!checks.has(index)) return;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      for (const midi of (await scheduleAgentRequest(agent, "piano_pressed", {}, context) as unknown as { pressed: number[] }).pressed) seen.add(midi);
+    },
+  }));
+  const confirmed = [...seen].some((midi) => strikes.some((strike) => strike.midi === midi));
+  return {
+    status: "ok", tabId, notes: strikes.length, seconds: Math.round((frames.at(-1)?.at ?? 0) / 100) / 10, confirmed,
+    ...(confirmed ? { done: "The piano keys were seen moving. No screenshot or further check is needed" } : { check: "The notes were sent, but this page does not show keys being pressed, so it cannot be confirmed" }),
+    piano: `${pitchName(keys[0]!.midi)} to ${pitchName(keys.at(-1)!.midi)}`,
+    ...(octaves ? { moved: `${Math.abs(octaves)} octave${Math.abs(octaves) > 1 ? "s" : ""} ${octaves > 0 ? "up" : "down"} to fit this piano` } : {}),
+    ...(dropped ? { skipped: `${dropped} notes this piano does not have` } : {}),
+    worstLateMs,
+  };
+}
+
+const comparable = (value: string): string => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+
+/** Writes a whole formatted piece in one go and reads it back, so nothing needs checking by eye. */
+async function writePage(payload: Phase5Payloads["write_page"], context: RequestContext): Promise<Record<string, unknown>> {
+  const tabId = await debugTarget(payload.tabId, context);
+  const where = payload.where ?? "end";
+  const run = (request: Phase5Payloads["computer"]): Promise<unknown> => computer.run(tabId, { ...request, screenshot: false }, context);
+  await attachAuthorizedInput(tabId, context);
+  await debugCapture.start(tabId);
+  if (payload.target !== undefined) await run({ action: "left_click", target: payload.target });
+  // The editor may sit in an embedded frame, sometimes from another site.
+  await ensureAgents(tabId, context);
+  const offers = await Promise.all((await waitForAgents(tabId, undefined, undefined, context)).map(async (candidate) => {
+    const offer = scheduleAgentRequest(candidate, "write_offer", {}, context) as Promise<unknown> as Promise<{ area: number; focused: boolean }>;
+    return { agent: candidate, ...await Promise.race([offer, new Promise<{ area: number; focused: boolean }>((resolve) => setTimeout(() => resolve({ area: 0, focused: false }), FRAME_PATIENCE_MS))]).catch(() => ({ area: 0, focused: false })) };
+  }));
+  offers.sort((a, b) => Number(b.focused) - Number(a.focused) || b.area - a.area);
+  const agent = offers[0] && offers[0].area > 0 ? offers[0].agent : await currentAgent(tabId, 0, context);
+  const { kind } = await scheduleAgentRequest(agent, "write_prepare", { where }, context) as { kind: string };
+  const mac = /Mac/i.test(navigator.platform);
+  if (kind === "google-other" && where !== "cursor") throw Object.assign(new Error("In Google Sheets and Slides, select the cell or text box first and use where: cursor"), { code: "NOT_SUPPORTED", inputMayHaveBeenDispatched: false });
+  if (kind === "google-docs" && where !== "cursor") {
+    const existing = (await scheduleAgentRequest(agent, "write_read", {}, context)).text;
+    if (where === "replace") await run({ action: "key", text: `${mac ? "cmd" : "ctrl"}+a Backspace` });
+    else await run({ action: "key", text: `${mac ? "cmd+ArrowDown" : "ctrl+End"}${existing ? " Return" : ""}` });
+  }
+  // Editors notice a moved selection a moment after it happens.
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  let written: { text: string; words: number };
+  try { written = await tabGate.exclusive(tabId, () => scheduleAgentRequest(agent, "write_insert", { content: payload.content }, context)) as unknown as typeof written; }
+  catch (error) { throw Object.assign(error instanceof Error ? error : new Error("Writing failed"), { inputMayHaveBeenDispatched: where === "replace" }); }
+  const expected = comparable(written.text);
+  let found = "";
+  let lost: string[] = [];
+  let confirmed = false;
+  // Google Docs shows the text at once but serves it only after saving.
+  for (let attempt = 0; attempt < 12 && !confirmed; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 300 : 900));
+    const back = await scheduleAgentRequest(agent, "write_read", { content: payload.content }, context).catch(() => ({})) as { text?: string; lost?: string[] };
+    found = back.text ?? "";
+    lost = back.lost ?? [];
+    // Block editors put their own labels between paragraphs, so look for each line.
+    const page = comparable(found);
+    confirmed = page.includes(expected) || written.text.split("\n").map(comparable).every((line) => page.includes(line));
+    if (kind === "google-other") break;
+  }
+  return {
+    status: "ok", tabId, words: written.words, confirmed,
+    ...(confirmed && lost.length ? { done: `The text is on the page, but this editor did not keep the ${lost.join(", ")}` } : confirmed ? { done: "The text is on the page, formatted. No screenshot or further check is needed" }
+      : { check: "The text was sent but could not be read back. Look at one screenshot before doing anything else" }),
+    documentNow: found.length > 1_500 ? `${found.slice(0, 1_500)}…` : found,
+    untrustedContent: true,
+  };
+}
+
 async function runComputer(payload: Phase5Payloads["computer"], context: RequestContext): Promise<Record<string, unknown>> {
   // With no tab open yet, navigating to a local page opens one.
   if (payload.action === "navigate" && payload.tabId === undefined && !sessions.get() && isLocalUrl(payload.url) && await autoLocalhost()) {
@@ -1081,16 +1317,7 @@ async function reloadPage(requestedTabId: number | undefined, context: RequestCo
   await getDebuggerController().attach(tabId, inputOptions(context));
   await debugCapture.start(tabId);
   const since = debugCapture.cursor;
-  await stage(context, "page.reload", () => new Promise<void>((resolve, reject) => {
-    const done = (updated: number, change: { status?: string }): void => {
-      if (updated !== tabId || change.status !== "complete") return;
-      chrome.tabs.onUpdated.removeListener(done);
-      resolve();
-    };
-    chrome.tabs.onUpdated.addListener(done);
-    context.signal.addEventListener("abort", () => { chrome.tabs.onUpdated.removeListener(done); reject(new Error("Reload did not finish")); }, { once: true });
-    chrome.tabs.reload(tabId).catch(reject);
-  }));
+  await settleNavigation(tabId, context, () => chrome.tabs.reload(tabId));
   // Applications keep rendering and fetching after the load event.
   await new Promise((resolve) => setTimeout(resolve, 1_000));
   return { status: "reloaded", tabId, since };
@@ -1099,7 +1326,7 @@ async function reloadPage(requestedTabId: number | undefined, context: RequestCo
 const PASSIVE_ACTIONS = new Set(["screenshot", "zoom", "wait", "cursor_position"]);
 function changesPage(request: BridgeRequest): boolean {
   if (request.method === "computer") return !PASSIVE_ACTIONS.has(request.payload.action);
-  return ["page_reload", "act", "scroll", "semantic_drag", "input_sequence_start", "input_key_press", "media_control"].includes(request.method);
+  return ["page_reload", "write_page", "play_tune", "act", "scroll", "semantic_drag", "input_sequence_start", "input_key_press", "media_control"].includes(request.method);
 }
 
 /** Plain words for the activity list. Typed text is left out because it can be private. */
@@ -1109,6 +1336,8 @@ function describeRequest(request: BridgeRequest): string | undefined {
     case "read_page": return "Read the page";
     case "page_inspect": return `Inspected ${request.payload.target ?? "an element"}`;
     case "page_reload": return "Reloaded the page";
+    case "play_tune": return "Played a tune";
+    case "write_page": return `Wrote ${request.payload.content.length} characters`;
     case "computer": {
       const { action, target, url, notes } = request.payload;
       const name = action.replace(/^left_(?=click)/, "").replaceAll("_", " ");
@@ -1116,6 +1345,15 @@ function describeRequest(request: BridgeRequest): string | undefined {
     }
     default: return changesPage(request) ? request.method.replaceAll("_", " ") : undefined;
   }
+}
+
+/** Work stays on its tab when the user looks at another one, so the agent is told rather than moved. */
+async function otherTabInView(request: BridgeRequest, usedTabId: number | undefined): Promise<Record<string, unknown> | undefined> {
+  if (usedTabId === undefined || !["debug_read", "read_page", "page_inspect", "computer", "write_page", "play_tune", "page_reload"].includes(request.method)) return undefined;
+  if (request.method === "computer" && request.payload.screenshot === false) return undefined;
+  const [viewed] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (viewed?.id === undefined || viewed.id === usedTabId || !sessions.get(viewed.id)) return undefined;
+  return { tabId: viewed.id, title: (viewed.title ?? "").slice(0, 80), note: "Another switched-on tab. Work continues on the first one; pass this tabId only if the request is about this tab" };
 }
 
 let activityWrite: Promise<void> = Promise.resolve();
@@ -1133,7 +1371,7 @@ function recordActivity(request: BridgeRequest, tabId: number | undefined, faile
 async function handleBridgeRequest(request: BridgeRequest, context: RequestContext): Promise<Record<string, unknown>> {
   context.check("request.dispatch");
   if (changesPage(request) && !(await readSettings()).controlEnabled) {
-    throw Object.assign(new Error("The user allows looking at pages but not acting on them. They can change this in the GodsHand settings"), { code: "CONTROL_OFF", inputMayHaveBeenDispatched: false });
+    throw Object.assign(new Error("The user allows looking at pages but not acting on them. They can change this in the Gods Hand settings"), { code: "CONTROL_OFF", inputMayHaveBeenDispatched: false });
   }
   if (!["hello", "ping", "computer_access", "action_status", "input_sequence_status", "input_sequence_cancel"].includes(request.method)) {
     const tabId = (request.payload as { tabId?: number }).tabId;
@@ -1145,6 +1383,8 @@ async function handleBridgeRequest(request: BridgeRequest, context: RequestConte
     // Read here because the extension's settings page is the one place an agent cannot click.
     case "computer_access": { const { keyboardEnabled, volumeEnabled } = await readSettings(); return { keyboard: keyboardEnabled, volume: volumeEnabled }; }
     case "page_inspect": return inspectPage(request.payload, context);
+    case "play_tune": return playTune(request.payload, context);
+    case "write_page": return writePage(request.payload, context);
     case "read_page": return readPage(request.payload, context);
     case "page_reload": return reloadPage(request.payload.tabId, context);
     case "tabs_list": return listTabs(context);
@@ -1228,9 +1468,10 @@ function handleBridgeMessage(messageText: string, source: WebSocket): void {
   const context = new RequestContext(Math.min(message.deadlineAt ?? Date.now() + budget, Date.now() + budget) - 100, message.traceId ?? message.id);
   activeRequests.set(context, source);
   void handleBridgeRequest(message, context)
-    .then((payload) => {
+    .then(async (payload) => {
       recordActivity(message, context.tabId, false);
-      sendBridge(createSuccessResponse(message, payload, context.observability()), source);
+      const elsewhere = await otherTabInView(message, context.tabId).catch(() => undefined);
+      sendBridge(createSuccessResponse(message, elsewhere ? { ...payload, userIsLookingAt: elsewhere } : payload, context.observability()), source);
     })
     .catch((error: unknown) => {
       recordActivity(message, context.tabId, true);
@@ -1257,7 +1498,7 @@ async function connectToBroker(): Promise<void> {
         protocolVersion: 1,
         clientType: "extension",
         clientId: chrome.runtime.id,
-        capabilities: ["phase1.ping", "phase2.observe", "phase3.act", "phase4.frames", "phase4.shadow-dom", "control.deadlines", "control.tabs", "control.input-sequence", "debug.read"],
+        capabilities: ["phase1.ping", "phase2.observe", "phase3.act", "phase4.frames", "phase4.shadow-dom", "control.deadlines", "control.tabs", "control.input-sequence", "debug.read", "page.write", "page.play", "page.within"],
       });
       handshakeRequestId = hello.id;
       sendBridge(hello, candidate);
@@ -1343,7 +1584,12 @@ chrome.runtime.onConnect.addListener((port) => {
     if (!isRecord(message)) return;
     if (message.type === "ready") {
       const ready = message as unknown as AgentReadyMessage;
-      if (ready.agentVersion !== 5) { port.disconnect(); return; }
+      if (ready.agentVersion !== 6) {
+        outdated = true;
+        port.disconnect();
+        for (const waiter of agentWaiters.splice(0)) { clearTimeout(waiter.timer); waiter.resolve([]); }
+        return;
+      }
       connection.url = typeof ready.url === "string" ? ready.url : "about:blank";
       connection.title = typeof ready.title === "string" ? ready.title : "";
       connection.framePosition = Array.isArray(ready.framePosition) ? ready.framePosition.map(Number) : [];
@@ -1377,6 +1623,10 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
+chrome.runtime.onInstalled.addListener(({ reason }) => {
+  if (reason === "install") void chrome.tabs.create({ url: chrome.runtime.getURL("guide/index.html") }).catch(() => undefined);
+});
+
 chrome.action.onClicked.addListener((tab) => {
   // Compatibility with an older manifest: enabling twice is no longer a toggle.
   if (tab.id !== undefined) void enableSession(tab.id).catch(() => undefined);
@@ -1394,6 +1644,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 chrome.tabs.onUpdated.addListener((tabId, change) => {
   // Chrome drops a tab's own icon on every navigation.
   if (change.status !== undefined || change.url !== undefined) void refreshIcon(tabId).catch(() => undefined);
+  if (change.url !== undefined) debugCapture.setSite(tabId, siteOf(change.url));
   if (change.status === "complete") navigatingTabs.delete(tabId);
 });
 
@@ -1419,7 +1670,7 @@ function documentReplaced(tabId: number): void {
 chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
   if (!isRecord(message) || message.type !== "session-control") return;
   if (sender.id !== chrome.runtime.id || !["session.html", "options.html"].some((page) => sender.url?.split(/[?#]/)[0] === chrome.runtime.getURL(page))) {
-    respond({ ok: false, error: "Only the GodsHand popup and settings can do this" });
+    respond({ ok: false, error: "Only the Gods Hand popup and settings can do this" });
     return;
   }
   const context = new RequestContext(Date.now() + 10_000);

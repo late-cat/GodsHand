@@ -277,6 +277,40 @@ export class DebuggerController {
     });
   }
 
+  /**
+   * Holds several points at once, like fingers on a screen: the only trusted input that
+   * can play a chord. Each frame lists every finger that is down from then on. A late
+   * frame is sent at once rather than ending the tune.
+   */
+  public async touchTimeline(tabId: number, frames: ReadonlyArray<{ at: number; points: ReadonlyArray<{ id: number; x: number; y: number }> }>, options: InputOptions & { onFrame?: (index: number) => Promise<void> } = {}): Promise<{ worstLateMs: number }> {
+    let worst = 0;
+    await this.inputOperation(tabId, "cdp.touch", options, async (op) => {
+      const touching = new Map<number, { id: number; x: number; y: number }>();
+      const send = async (points: ReadonlyArray<{ id: number; x: number; y: number }>): Promise<void> => {
+        const dispatch = async (type: string, list: typeof points): Promise<void> => {
+          await this.sendInput(op, "Input.dispatchTouchEvent", { type, touchPoints: list.map(({ id, x, y }) => ({ id, x, y, radiusX: 4, radiusY: 4, force: 1 })) }, "cdp.touch.dispatch");
+        };
+        // Chrome expects touchEnd to list the fingers that lift, not those that stay.
+        const wanted = new Set(points.map(({ id }) => id));
+        const lifting = [...touching.values()].filter(({ id }) => !wanted.has(id));
+        if (lifting.length > 0) { await dispatch("touchEnd", lifting); for (const { id } of lifting) touching.delete(id); }
+        if (points.some(({ id }) => !touching.has(id))) { await dispatch("touchStart", points); for (const point of points) touching.set(point.id, point); }
+      };
+      try {
+        const base = performance.now() + 60;
+        for (const [index, frame] of frames.entries()) {
+          await waitUntil(base + frame.at, op, "cdp.touch.wait");
+          worst = Math.max(worst, performance.now() - base - frame.at);
+          await send(frame.points);
+          if (options.onFrame) void options.onFrame(index).catch(() => undefined);
+        }
+      } finally {
+        if (touching.size > 0 && this.attachedTabs.has(tabId)) await chrome.debugger.sendCommand({ tabId }, "Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }).catch(() => undefined);
+      }
+    }, INPUT_BUDGET_MS + (frames.at(-1)?.at ?? 0));
+    return { worstLateMs: Math.round(worst) };
+  }
+
   /** Types as a keyboard would, so games, editors and autocomplete see each key. */
   public async typeKeys(tabId: number, text: string, options: InputOptions = {}): Promise<void> {
     this.validateText(text);
@@ -876,9 +910,14 @@ export class DebuggerController {
   private async runPath(op: InputOperation, points: readonly PointerPathPoint[], modifiers?: InputModifiers, base = performance.now()): Promise<void> {
     let previousOffset: number | undefined;
     let previousEnd = base;
+    let slipped = 0;
     for (const point of points) {
+      // A slow page moves the rest of the path back. It must not abandon a drag halfway.
+      const overrun = previousOffset !== undefined && point.atMs > previousOffset ? Math.max(0, previousEnd - (base + point.atMs)) : 0;
+      slipped += overrun;
+      base += overrun;
       const due = base + point.atMs;
-      if (previousOffset !== undefined && point.atMs > previousOffset && previousEnd > due) throw new CdpInputError("INPUT_TIMING_MISSED", "Pointer path cannot catch up overdue moves", { stage: "cdp.path.timing" });
+      if (slipped > 600) throw new CdpInputError("INPUT_TIMING_MISSED", "Pointer path cannot catch up overdue moves", { stage: "cdp.path.timing" });
       await waitUntil(due, op, "cdp.path.wait");
       if (performance.now() - due > 150) throw new CdpInputError("INPUT_TIMING_MISSED", "Pointer path missed its timing bound", { stage: "cdp.path.timing" });
       await this.move(op, point.x, point.y, modifiers);

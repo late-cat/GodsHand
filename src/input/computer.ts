@@ -14,6 +14,7 @@ export const computerSchema = z.object({
   action: z.enum(computerActions),
   coordinate: point.optional().describe("[x, y] in pixels of the latest screenshot"),
   target: z.string().min(1).max(256).optional().describe("Instead of coordinate: the visible name of a button, link or field, e.g. \"Save order\""),
+  within: z.string().min(1).max(200).optional().describe("With target, when several things share a name: words that appear next to the right one, e.g. target \"Play\" within \"Sorry\""),
   ref: z.string().min(1).max(140).optional().describe("Instead of coordinate: a ref from page_read"),
   start_coordinate: point.optional().describe("[x, y] where left_click_drag starts"),
   region: z.array(z.number().finite().min(0).max(32_768)).length(4).optional().describe("[x0, y0, x1, y1] to enlarge with zoom"),

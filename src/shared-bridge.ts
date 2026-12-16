@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { WebSocket } from "ws";
-import { BridgeRequestError, BridgeServer, type BridgeClient, type BridgeHealth, type BridgeServerOptions, type ExtensionPingResult } from "./bridge.js";
+import { BridgeRequestError, BridgeServer, compareVersions, type BridgeClient, type BridgeHealth, type BridgeServerOptions, type ExtensionPingResult } from "./bridge.js";
 import { MAX_BRIDGE_MESSAGE_BYTES, type BridgeMethod, type BridgePayloadByMethod } from "./protocol.js";
 import { LOOPBACK_HOST } from "./security.js";
 import { BRIDGE_REQUEST_TIMEOUTS, type BridgeRequestTimeoutMethod } from "./timeouts.js";
@@ -43,6 +43,7 @@ export class SharedBridge implements BridgeClient {
   private readonly calls = new Map<string, PendingCall>();
   private readonly readyWaiters = new Set<() => void>();
   private closed = false;
+  private outdatedOwner = false;
   private lastFailure = "God's Hand is still starting";
   private loop: Promise<void> | null = null;
 
@@ -77,12 +78,19 @@ export class SharedBridge implements BridgeClient {
     await this.ready();
     if (this.owner) return this.owner.requestExtension(method, payload);
     const budget = BRIDGE_REQUEST_TIMEOUTS[method as BridgeRequestTimeoutMethod] + (this.options.extensionWaitMs ?? 0) + 1_000;
-    return await this.callPeer({ op: "request", method, payload }, budget) as Record<string, unknown>;
+    try {
+      return await this.callPeer({ op: "request", method, payload }, budget) as Record<string, unknown>;
+    } catch (error) {
+      if (this.outdatedOwner && ["INVALID_FIELD", "UNKNOWN_METHOD"].includes((error as { code?: string }).code ?? "")) {
+        throw new BridgeRequestError("OLDER_SERVER_RUNNING", "Another open editor is running an older God's Hand that does not know this action. Ask the user to quit and reopen their other editors, then try again");
+      }
+      throw error;
+    }
   }
 
   private async elect(): Promise<void> {
     while (!this.closed && !this.owner && !this.peer) {
-      const server = new BridgeServer(this.options);
+      const server: BridgeServer = new BridgeServer({ ...this.options, onYield: () => { void this.yield(server); } });
       try {
         await server.start();
         if (this.closed) { await server.close(); return; }
@@ -90,12 +98,32 @@ export class SharedBridge implements BridgeClient {
       } catch (error) {
         await server.close().catch(() => undefined);
         if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE") this.lastFailure = (error as Error).message;
-        else if (await this.joinPeer()) break;
+        else if (await this.joinPeer()) { await this.replaceOlderOwner(); break; }
         else this.lastFailure = `Port ${this.options.port} is used by another program or an older God's Hand. Stop it, or set GODS_HAND_BRIDGE_PORT`;
         await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
       }
     }
     for (const release of [...this.readyWaiters]) release();
+  }
+
+  /** A newer process wants the port: hand it over and relay through it instead. */
+  private async yield(server: BridgeServer): Promise<void> {
+    if (this.owner !== server || this.closed) return;
+    this.owner = null;
+    await server.close().catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    if (!this.closed) this.start();
+  }
+
+  /** npm updates each editor at its next restart, so different versions meet here. The newest should own the port. */
+  private async replaceOlderOwner(): Promise<void> {
+    if (this.options.version === undefined) return;
+    try {
+      const { version } = await this.callPeer({ op: "health" }, 3_000) as { version?: string };
+      this.outdatedOwner = compareVersions(this.options.version, version) > 0;
+      // Versions before 0.2.1 do not know how to step aside.
+      if (this.outdatedOwner && version !== undefined) await this.callPeer({ op: "yield", version: this.options.version }, 3_000);
+    } catch { /* The relay still works; only newer requests would be refused. */ }
   }
 
   private joinPeer(): Promise<boolean> {

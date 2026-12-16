@@ -1,46 +1,43 @@
-# God's Hand
+# Gods Hand
 
-Lets any AI code editor that supports MCP see, debug and control the live tabs in your own Chrome.
+Lets the AI agent in any code editor that supports MCP see, debug and use the live tabs in your own Chrome.
 
 > /gh what's the button error on the website tab?
 
 The agent gets the console errors, the failed request and what the server answered, finds the cause in your code and fixes it. No screenshots to paste.
 
+A guide opens when you install the extension. It covers each editor, example requests, updating and fixing problems. You can open it again from the extension's popup.
+
 ## Set up
 
 You need Chrome 120 or newer and Node.js 20 or newer.
 
-**1. Add the extension**
+1. **Add the extension** from the Chrome Web Store. Until it is listed there, [load it from this repository](#load-the-extension-from-source).
+2. **Connect your editor:**
 
-```sh
-npm ci && npm run build
-```
+   ```sh
+   npx -y godshand setup
+   ```
 
-Open `chrome://extensions`, switch on **Developer mode**, choose **Load unpacked** and select `dist/extension`. Do not select the `extension` folder, which holds only source files.
+   This finds VS Code, Cursor, Antigravity, Windsurf, Claude Code, Claude Desktop and Gemini CLI, and connects the ones you have. Name one to connect only that, for example `setup vscode`. Files it changes are backed up next to the original.
+3. **Quit the editor completely** and open it again.
+4. **Switch on a tab.** Click the Gods Hand icon, or press Alt+Shift+G. Localhost pages work without this.
 
-**2. Connect your editor**
-
-```sh
-node dist/main.js setup
-```
-
-This finds VS Code, Cursor, Antigravity, Windsurf, Claude Code, Claude Desktop and Gemini CLI, and connects the ones you have. Name one to connect only that, for example `setup vscode`. Files it changes are backed up next to the original. For any other editor, add this to its MCP settings:
+There are no tokens or IDs to copy, and several editors can be open at once. For any other editor, add this to its MCP settings:
 
 ```json
-{ "mcpServers": { "gods-hand": { "command": "node", "args": ["/path/to/GodsHand/dist/main.js"] } } }
+{ "mcpServers": { "gods-hand": { "command": "npx", "args": ["-y", "godshand"] } } }
 ```
-
-Restart the editor. There are no tokens or IDs to copy, and several editors can be open at once.
-
-**3. Switch on a tab**
-
-Click the GodsHand icon on the tab, or press Alt+Shift+G. Localhost pages work without this.
 
 | Ring | Meaning |
 |---|---|
 | Green | Your editor can use this tab |
 | Amber | The tab is on, but no editor is connected |
 | Red | The tab is off |
+
+## Update
+
+Quit your editor and open it again. Each start gets the newest server from npm. Chrome updates the extension by itself.
 
 ## Tools
 
@@ -50,6 +47,8 @@ Click the GodsHand icon on the tab, or press Alt+Shift+G. Localhost pages work w
 | `page_inspect` | Why a control misbehaves: what covers or disables it, its handlers, and its React, Vue or Svelte component |
 | `page_computer` | Screenshot, click, fill, type, keys, scroll, drag, play timed notes, navigate, dialogs. Takes a visible name, a ref or a coordinate |
 | `page_steps` | Up to 60 of those actions in one call. Stops at the first failure |
+| `page_write` | Writes formatted text into Google Docs and other web editors, or replaces what is there |
+| `page_play` | Finds an on-screen piano and plays a tune on it |
 | `page_read` | The page's text and controls, in a compact form |
 | `page_reload` | Reloads with error capture already running |
 | `page_tabs_list`, `page_target_select` | Choose between tabs that are on |
@@ -71,6 +70,14 @@ In Claude Code and Antigravity, `/gh` starts any of this; setup installs it. Oth
 - It cannot upload files or run scripts in a page.
 - Errors that happen only on your server appear here as the failed request.
 
+## Load the extension from source
+
+```sh
+npm ci && npm run build
+```
+
+Open `chrome://extensions`, switch on **Developer mode**, choose **Load unpacked** and select `dist/extension`. Do not select the `extension` folder, which holds only source files. Then run `node dist/main.js setup`, which connects your editor to this copy and lets the server accept the extension.
+
 ## Develop
 
 ```sh
@@ -79,4 +86,4 @@ npm run test:e2e  # drives a real Chrome with a temporary profile
 npm run package   # builds gods-hand-extension.zip for the Chrome Web Store
 ```
 
-`GODS_HAND_BRIDGE_PORT` changes the port (also change it in the extension settings). `GODS_HAND_ALLOWED_ORIGINS` replaces the accepted extension IDs. `GODS_HAND_ADVANCED=1` adds the older low-level tools, and the recipe tools when Supabase is configured. Store text is in [store/listing.md](store/listing.md).
+`GODS_HAND_BRIDGE_PORT` changes the port (also change it in the extension settings). `GODS_HAND_ALLOWED_ORIGINS` replaces the accepted extension IDs. `GODS_HAND_ADVANCED=1` adds the older low-level tools, and the recipe tools when Supabase is configured. The guide and privacy policy are in [docs](docs), which the build also copies into the extension. Store text is in [store/listing.md](store/listing.md).

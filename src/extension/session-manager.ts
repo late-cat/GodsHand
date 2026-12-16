@@ -409,11 +409,12 @@ export class TabSessionManager {
   private async resolveCurrent(tabId?: number): Promise<TabSession> {
     if (tabId !== undefined) requireTabId(tabId);
     const target = tabId ?? this.selection;
-    if (target === null) throw sessionError("SESSION_NOT_AUTHORIZED", "No tab is switched on. Ask the user to open the page, click the GodsHand icon and switch it on");
+    if (target === null) throw sessionError("SESSION_NOT_AUTHORIZED", "No tab is switched on. Ask the user to open the page, click the Gods Hand icon and switch it on");
     const session = this.sessions.get(target);
     if (!session || !await this.validate(session)) {
       const reason = this.revocations.get(target)?.reason ?? "NOT_ENABLED";
-      throw sessionError("TAB_NOT_AUTHORIZED", `This tab is switched off (${reason}). Ask the user to click the GodsHand icon on it and switch it on`);
+      if (reason === "TAB_CLOSED") throw sessionError("TAB_CLOSED", "That tab was closed. Leave out tabId to use the tab that is open now");
+      throw sessionError("TAB_NOT_AUTHORIZED", `This tab is switched off (${reason}). Ask the user to click the Gods Hand icon on it and switch it on`);
     }
     return session;
   }
