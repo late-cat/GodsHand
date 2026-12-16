@@ -610,6 +610,9 @@ try {
     const replaced = await one.call("page_write", { tabId: home, where: "replace", content: "# Fresh start" });
     assert.deepEqual([replaced.confirmed, replaced.documentNow], [true, "Fresh start"], JSON.stringify(replaced).slice(0, 500));
     assert.match(await evaluate("model()"), /^<h1>Fresh start<\/h1>$/);
+    await one.call("page_write", { tabId: home, where: "replace", content: "<table><tr><td>Day</td><td>Time</td><td>Paper</td></tr><tr><td>Wednesday</td><td>2:00 PM - 5:00 PM</td><td>Design and Analysis of Algorithms for everybody who needs them</td></tr></table>" });
+    const widths = [...(await evaluate("model()")).matchAll(/<col width="(\d+)"/g)].map((match) => Number(match[1]));
+    assert.ok(widths.length === 3 && widths[0] >= 80 && widths[1] >= 130 && widths[2] > widths[1] && widths.reduce((a, b) => a + b) <= 624, JSON.stringify(widths));
     await use("navigate", { tabId: home, url: `${origin}/editors`, screenshot: false });
   });
   await check("clicks colour cells by name, answers in words, and suggests names for a wrong guess", async () => {

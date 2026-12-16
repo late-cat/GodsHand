@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { openChrome } from "./browser.js";
 import { createMcpServer, VERSION } from "./mcp.js";
+import { retireOlderServer } from "./retire.js";
 import { localExtensionOrigins, parseAllowedOrigins } from "./security.js";
 import { npxCommand, refreshSkills, setup } from "./setup.js";
 import { readPeerSecret, SharedBridge } from "./shared-bridge.js";
@@ -50,6 +51,7 @@ const bridge = new SharedBridge({
   allowedOrigins: trustedOrigins(),
   extensionWaitMs: EXTENSION_WAIT_MS,
   openBrowser: openChrome,
+  retireOlder: retireOlderServer,
   peerSecret: readPeerSecret(),
   version: VERSION,
   logger: {

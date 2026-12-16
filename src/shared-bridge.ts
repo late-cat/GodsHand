@@ -11,6 +11,8 @@ import { BRIDGE_REQUEST_TIMEOUTS, type BridgeRequestTimeoutMethod } from "./time
 const RETRY_DELAY_MS = 250;
 const PEER_CONNECT_TIMEOUT_MS = 2_000;
 const READY_WAIT_MS = 10_000;
+/** Safe to ask twice. */
+const READS = new Set<BridgeMethod>(["tabs_list", "session_status", "read_page", "debug_read", "page_inspect", "observe", "find", "computer_access", "ping"]);
 
 /** Readable only by this OS user, so other accounts cannot drive the browser. */
 export function readPeerSecret(path = join(homedir(), ".config", "gods-hand", "peer-secret")): string {
@@ -44,10 +46,14 @@ export class SharedBridge implements BridgeClient {
   private readonly readyWaiters = new Set<() => void>();
   private closed = false;
   private outdatedOwner = false;
+  /** Set while an older owner is being replaced. A request sent through it then would be lost. */
+  private handover: Promise<void> | null = null;
+  /** The newest version should win the free port, so others let it go first. */
+  private startNotBefore = 0;
   private lastFailure = "God's Hand is still starting";
   private loop: Promise<void> | null = null;
 
-  public constructor(private readonly options: BridgeServerOptions & { peerSecret: string }) {}
+  public constructor(private readonly options: BridgeServerOptions & { peerSecret: string; retireOlder?: (port: number) => Promise<boolean> }) {}
 
   public get role(): "owner" | "peer" | "none" {
     return this.owner ? "owner" : this.peer ? "peer" : "none";
@@ -74,7 +80,20 @@ export class SharedBridge implements BridgeClient {
     return this.owner ? this.owner.pingExtension() : await this.callPeer({ op: "ping" }, 5_000) as ExtensionPingResult;
   }
 
+  /** A request caught in a change of owner is sent again, unless it may already have acted on the page. */
   public async requestExtension<M extends Exclude<BridgeMethod, "hello">>(method: M, payload: BridgePayloadByMethod[M]): Promise<Record<string, unknown>> {
+    for (let attempt = 1; ; attempt += 1) {
+      try { return await this.relay(method, payload); }
+      catch (error) {
+        const { code, inputMayHaveBeenDispatched } = error as { code?: string; inputMayHaveBeenDispatched?: boolean };
+        const moved = code === "BRIDGE_MOVING" || (code === "BRIDGE_CLOSED" && (inputMayHaveBeenDispatched !== true || READS.has(method)));
+        if (!moved || this.closed || attempt >= 5) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 100 * attempt));
+      }
+    }
+  }
+
+  private async relay<M extends Exclude<BridgeMethod, "hello">>(method: M, payload: BridgePayloadByMethod[M]): Promise<Record<string, unknown>> {
     await this.ready();
     if (this.owner) return this.owner.requestExtension(method, payload);
     const budget = BRIDGE_REQUEST_TIMEOUTS[method as BridgeRequestTimeoutMethod] + (this.options.extensionWaitMs ?? 0) + 1_000;
@@ -89,13 +108,15 @@ export class SharedBridge implements BridgeClient {
         }
       }
       if (this.outdatedOwner && ["INVALID_FIELD", "UNKNOWN_METHOD"].includes((error as { code?: string }).code ?? "")) {
-        throw new BridgeRequestError("OLDER_SERVER_RUNNING", "Another open editor is running an older God's Hand that does not know this action. Ask the user to quit and reopen their other editors, then try again");
+        throw new BridgeRequestError("OLDER_SERVER_RUNNING", "Another open editor is running an older God's Hand that does not know this action. Ask the user to quit and reopen all their editors. If that does not help, one is still running in the background and a computer restart clears it");
       }
       throw error;
     }
   }
 
   private async elect(): Promise<void> {
+    const rest = this.startNotBefore - Date.now();
+    if (rest > 0) await new Promise((resolve) => setTimeout(resolve, rest));
     while (!this.closed && !this.owner && !this.peer) {
       const server: BridgeServer = new BridgeServer({ ...this.options, onYield: () => { void this.yield(server); } });
       try {
@@ -105,7 +126,7 @@ export class SharedBridge implements BridgeClient {
       } catch (error) {
         await server.close().catch(() => undefined);
         if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE") this.lastFailure = (error as Error).message;
-        else if (await this.joinPeer()) { await this.replaceOlderOwner(); break; }
+        else if (await this.joinPeer()) { const handover: Promise<void> = this.replaceOlderOwner().finally(() => { if (this.handover === handover) this.handover = null; }); this.handover = handover; break; }
         else this.lastFailure = `Port ${this.options.port} is used by another program or an older God's Hand. Stop it, or set GODS_HAND_BRIDGE_PORT`;
         await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
       }
@@ -128,8 +149,14 @@ export class SharedBridge implements BridgeClient {
     try {
       const { version } = await this.callPeer({ op: "health" }, 3_000) as { version?: string };
       this.outdatedOwner = compareVersions(this.options.version, version) > 0;
-      // Versions before 0.2.1 do not know how to step aside.
-      if (this.outdatedOwner && version !== undefined) await this.callPeer({ op: "yield", version: this.options.version }, 3_000);
+      // Versions before 0.2.1 do not say which they are, and do not know how to step aside.
+      if (!this.outdatedOwner) return;
+      const old = this.peer;
+      const leaving = version === undefined ? await this.options.retireOlder?.(this.options.port) ?? false
+        : await this.callPeer({ op: "yield", version: this.options.version }, 3_000).then(() => true, (error: { code?: string }) => error.code === "BRIDGE_CLOSED");
+      // Over when this process owns the port, or has joined whoever was quicker.
+      for (const end = Date.now() + 6_000; leaving && !this.closed && Date.now() < end && (this.peer === old || this.role === "none");) await new Promise((resolve) => setTimeout(resolve, 50));
+      if (this.owner) this.outdatedOwner = false;
     } catch { /* The relay still works; only newer requests would be refused. */ }
   }
 
@@ -157,6 +184,7 @@ export class SharedBridge implements BridgeClient {
           call.reject(new BridgeRequestError("BRIDGE_CLOSED", "The God's Hand process that owned the connection exited", "bridge_peer", true));
         }
         this.calls.clear();
+        this.startNotBefore = Date.now() + (this.handover ? 0 : 400);
         if (!this.closed) queueMicrotask(() => this.start());
       });
     });
@@ -188,6 +216,7 @@ export class SharedBridge implements BridgeClient {
   }
 
   private async ready(): Promise<void> {
+    while (this.handover) await this.handover;
     if (this.role !== "none") return;
     if (this.closed) throw new BridgeRequestError("BRIDGE_CLOSED", "bridge is shutting down");
     this.start();
@@ -196,6 +225,7 @@ export class SharedBridge implements BridgeClient {
       const timer = setTimeout(done, READY_WAIT_MS);
       this.readyWaiters.add(done);
     });
+    while (this.handover) await this.handover;
     if (this.role === "none") throw new BridgeRequestError("BRIDGE_UNAVAILABLE", this.lastFailure);
   }
 }

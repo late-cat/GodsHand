@@ -2,7 +2,7 @@ import { redactSecrets } from "./redaction.js";
 
 const TAGS = new Set("H1 H2 H3 H4 H5 H6 P BR HR B STRONG I EM U S SPAN DIV UL OL LI A TABLE THEAD TBODY TR TD TH BLOCKQUOTE CODE PRE SUB SUP MARK".split(" "));
 const DROPPED = new Set("SCRIPT STYLE IFRAME OBJECT EMBED SVG MATH TEMPLATE LINK META TITLE NOSCRIPT IMG VIDEO AUDIO FORM INPUT BUTTON".split(" "));
-const STYLES = ["color", "background-color", "text-align", "font-weight", "font-style", "font-size", "font-family", "text-decoration"];
+const STYLES = ["color", "background-color", "text-align", "font-weight", "font-style", "font-size", "font-family", "text-decoration", "border", "padding"];
 
 const escape = (value: string): string => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const inline = (value: string): string => escape(value)
@@ -174,7 +174,7 @@ export function insertContent(content: string): { text: string; words: number; l
   } else {
     const data = new DataTransfer();
     const lead = kind === "rich" && element.closest(JOINS_BLOCKS) && element.innerText.trim() !== "" && !element.ownerDocument.defaultView!.getSelection()?.toString() ? "<p><br></p>" : "";
-    data.setData("text/html", lead + html);
+    data.setData("text/html", lead + (kind.startsWith("google") ? fitTables(html) : html));
     data.setData("text/plain", text);
     const Paste = (view as unknown as { ClipboardEvent: typeof ClipboardEvent }).ClipboardEvent;
     const paste = new Paste("paste", { clipboardData: data, bubbles: true, cancelable: true });
@@ -185,6 +185,42 @@ export function insertContent(content: string): { text: string; words: number; l
     }
   }
   return { text, words: text.split(/\s+/).filter((word) => /[\p{L}\p{N}]/u.test(word)).length, lead: text.slice(0, 40) };
+}
+
+/**
+ * Google Docs makes all columns equally wide unless told otherwise, which breaks words
+ * such as "Wednesday" in two. Short cells get the room they need; long ones share the rest.
+ */
+export function fitTables(html: string, pageWidth = 624): string {
+  const page = new DOMParser().parseFromString(html, "text/html");
+  for (const table of page.querySelectorAll("table")) {
+    const rows = [...table.querySelectorAll("tr")].map((row) => [...row.children] as HTMLElement[]);
+    for (const paragraph of table.querySelectorAll<HTMLElement>("p")) if (!paragraph.style.margin) paragraph.style.margin = "0";
+    for (const cell of rows.flat()) {
+      if (!cell.style.border) cell.style.border = "1px solid #b8c0c8";
+      if (!cell.style.padding) cell.style.padding = "6px";
+    }
+    table.style.borderCollapse = "collapse";
+    const count = Math.max(0, ...rows.map((cells) => cells.length));
+    if (count < 2 || count > 12 || table.querySelector("col, [colspan]") || rows.flat().some((cell) => cell.style.width)) continue;
+    const columns = Array.from({ length: count }, (_, index) => {
+      const texts = rows.map((cells) => (cells[index]?.textContent ?? "").replace(/\s+/g, " ").trim());
+      const wide = (length: number): number => length * 8.2 + 26;
+      // Dates, times and codes read badly when they wrap; sentences may.
+      const least = Math.max(40, ...texts.map((text) => wide(text.length <= 18 ? text.length : Math.max(...text.split(" ").map((word) => word.length)))));
+      return { least, wish: Math.max(least, ...texts.map((text) => Math.min(wide(text.length), 320))) };
+    });
+    const least = columns.reduce((sum, column) => sum + column.least, 0);
+    const extra = columns.reduce((sum, column) => sum + column.wish - column.least, 0);
+    const spare = pageWidth - least;
+    const widths = columns.map((column) => Math.floor(spare <= 0 ? column.least * pageWidth / least
+      : extra > 0 ? column.least + (column.wish - column.least) * spare / extra : column.least + spare / count));
+    const group = page.createElement("colgroup");
+    for (const width of widths) { const col = page.createElement("col"); col.setAttribute("width", String(width)); group.append(col); }
+    table.prepend(group);
+    table.style.width = `${pageWidth}px`;
+  }
+  return page.body.innerHTML;
 }
 
 /** A Google Doc is drawn on a canvas; its plain page, served by the same site, has the words. */

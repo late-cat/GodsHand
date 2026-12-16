@@ -292,6 +292,7 @@ export class BridgeServer {
   private readonly onYield: (() => void) | undefined;
   private readonly peers = new Set<WebSocket>();
   private readonly extensionWaiters = new Set<() => void>();
+  private leaving = false;
   private disconnectedAtMs = 0;
   private readonly logger: Pick<Console, "info" | "warn">;
   private startedAt = 0;
@@ -453,7 +454,7 @@ export class BridgeServer {
 
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
-      pending.reject(new BridgeRequestError("BRIDGE_CLOSED", "bridge is shutting down"));
+      pending.reject(new BridgeRequestError("BRIDGE_CLOSED", "bridge is shutting down", "bridge_peer", true));
     }
     this.pending.clear();
 
@@ -660,6 +661,8 @@ export class BridgeServer {
     payload: BridgePayloadByMethod[M],
   ): Promise<Record<string, unknown>> {
     await this.waitForExtension();
+    // Also for a request that was still waiting for Chrome when a newer version took over.
+    if (this.leaving) throw new BridgeRequestError("BRIDGE_MOVING", "A newer version is taking over. Nothing was done yet", "bridge_peer", false);
     const connection = this.activeConnection;
     if (
       this.stopping ||
@@ -739,13 +742,18 @@ export class BridgeServer {
         payload = { yields };
         // Let this answer and any work in progress out first.
         if (yields) void (async () => {
-          for (let waited = 0; waited < 5_000 && this.pending.size > 0; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
-          await new Promise((resolve) => setTimeout(resolve, 50));
+          await new Promise((resolve) => setTimeout(resolve, 30));
+          // A tune can take two minutes. Work goes on here until there is a gap.
+          for (const end = Date.now() + 130_000; Date.now() < end && this.pending.size > 0;) await new Promise((resolve) => setTimeout(resolve, 25));
+          this.leaving = true;
+          // Messages already on their way get an answer, so their senders know nothing was done.
+          await new Promise((resolve) => setTimeout(resolve, 150));
           this.onYield?.();
         })();
       }
       else {
         // Re-read through the normal protocol parser so a peer gets no looser validation.
+        if (this.leaving) throw new BridgeRequestError("BRIDGE_MOVING", "A newer version is taking over. Nothing was done yet", "bridge_peer", false);
         const request = parseBridgeMessage(JSON.stringify({ kind: "request", id: randomUUID(), method: message.method, payload: message.payload }));
         if (request.kind !== "request" || request.method === "hello") throw new BridgeProtocolError("UNKNOWN_METHOD", "Unknown bridge method");
         payload = await this.requestExtension(request.method, request.payload as never);

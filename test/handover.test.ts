@@ -52,3 +52,13 @@ it("opens the browser itself when an older server in charge cannot", async () =>
   await expect(newer.requestExtension("tabs_list", {})).rejects.toMatchObject({ code: "EXTENSION_NOT_CONNECTED" });
   expect(asked).toBe(1);
 });
+
+it("holds a request back while it takes over, so none is lost", async () => {
+  const older = start("0.3.0");
+  await until(() => older.role === "owner");
+  const newer = start("0.3.2");
+  // Sent at once, as an editor does when the user is already waiting.
+  const answers = await Promise.all([newer.health(), newer.health()]);
+  expect(answers.map(({ version }) => version)).toEqual(["0.3.2", "0.3.2"]);
+  expect(newer.role).toBe("owner");
+});
