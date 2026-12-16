@@ -7,7 +7,7 @@ import { notesToEvents, parseKeys } from "../src/input/computer.js";
 import { sequenceStartSchema } from "../src/input/events.js";
 import { macCommands, windowsCommands } from "../src/keyboard.js";
 import { redactSecrets, redactUrl } from "../src/observation/redaction.js";
-import { unpackedExtensionOrigin } from "../src/security.js";
+import { localExtensionOrigins, unpackedExtensionOrigin } from "../src/security.js";
 import { addToConfig, npxCommand, portableSkill } from "../src/setup.js";
 
 describe("keys", () => {
@@ -72,6 +72,16 @@ describe("setup", () => {
   it("derives the ID Chrome gives an unpacked extension", () => {
     expect(unpackedExtensionOrigin(tmpdir())).toMatch(/^chrome-extension:\/\/[a-p]{32}$/);
     expect(unpackedExtensionOrigin("/no/such/folder")).toBeUndefined();
+  });
+
+  it("lets an npx copy accept an extension loaded from a checkout", () => {
+    const file = join(mkdtempSync(join(tmpdir(), "gh-")), "gods-hand", "local.json");
+    expect(localExtensionOrigins(undefined, file)).toEqual([]);
+    const own = unpackedExtensionOrigin(tmpdir());
+    expect(localExtensionOrigins(tmpdir(), file)).toEqual([own]);
+    expect(localExtensionOrigins(undefined, file)).toEqual([own]);
+    writeFileSync(file, '["https://evil.example", "chrome-extension://short"]');
+    expect(localExtensionOrigins(undefined, file)).toEqual([]);
   });
 
   it("starts from editors that do not share the terminal's PATH", () => {

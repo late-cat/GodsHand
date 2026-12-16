@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 
 export const LOOPBACK_HOST = "127.0.0.1" as const;
 const CHROME_EXTENSION_ID_PATTERN = /^[a-p]{32}$/;
@@ -23,6 +25,26 @@ export function unpackedExtensionOrigin(directory: string): string | undefined {
   const id = createHash("sha256").update(bytes).digest("hex").slice(0, 32)
     .replace(/./g, (digit) => String.fromCharCode(97 + Number.parseInt(digit, 16)));
   return `chrome-extension://${id}`;
+}
+
+/**
+ * An extension loaded from a source checkout has an ID of its own. The checkout notes
+ * it here, in a file only this user can write, so a copy installed with npx accepts it too.
+ */
+export function localExtensionOrigins(checkoutDirectory?: string, file = join(homedir(), ".config", "gods-hand", "local-extensions.json")): string[] {
+  let known: string[] = [];
+  try {
+    const stored: unknown = JSON.parse(readFileSync(file, "utf8"));
+    if (Array.isArray(stored)) known = stored.filter((origin): origin is string => typeof origin === "string" && CHROME_EXTENSION_ORIGIN_PATTERN.test(origin));
+  } catch { /* Nothing has been noted yet. */ }
+  const own = checkoutDirectory === undefined ? undefined : unpackedExtensionOrigin(checkoutDirectory);
+  if (own === undefined || known.includes(own)) return known;
+  known = [...known, own].slice(-10);
+  try {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, JSON.stringify(known), { mode: 0o600 });
+  } catch { /* Only an npx copy would miss it. */ }
+  return known;
 }
 
 /**

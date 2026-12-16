@@ -4,11 +4,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { createMcpServer } from "./mcp.js";
-import { parseAllowedOrigins } from "./security.js";
+import { localExtensionOrigins, parseAllowedOrigins } from "./security.js";
 import { npxCommand, setup } from "./setup.js";
 import { readPeerSecret, SharedBridge } from "./shared-bridge.js";
 
 const moduleDirectory = dirname(fileURLToPath(import.meta.url));
+const fromNpx = /[\\/]_npx[\\/]/.test(moduleDirectory);
 for (const envPath of [join(process.cwd(), ".env"), join(moduleDirectory, "../.env")]) {
   if (existsSync(envPath)) {
     process.loadEnvFile(envPath);
@@ -29,16 +30,23 @@ function readPort(value: string | undefined): number {
 if (process.argv[2] === "setup" || process.argv[2] === "init") {
   // An npx run lives in a cache that gets cleared, so point editors at npx itself.
   const self = fileURLToPath(import.meta.url);
-  const server = /[\\/]_npx[\\/]/.test(self) ? npxCommand() : { command: process.execPath, args: [self] };
+  const server = fromNpx ? npxCommand() : { command: process.execPath, args: [self] };
   await setup(process.argv[3], server, join(moduleDirectory, "../skills"));
 } else {
   await startServer();
 }
 
+function trustedOrigins(): string[] {
+  const explicit = process.env.GODS_HAND_ALLOWED_ORIGINS;
+  const extension = join(moduleDirectory, "extension");
+  const origins = parseAllowedOrigins(explicit, extension);
+  return explicit?.trim() ? origins : [...new Set([...origins, ...localExtensionOrigins(fromNpx ? undefined : extension)])];
+}
+
 async function startServer() {
 const bridge = new SharedBridge({
   port: readPort(process.env.GODS_HAND_BRIDGE_PORT),
-  allowedOrigins: parseAllowedOrigins(process.env.GODS_HAND_ALLOWED_ORIGINS, join(moduleDirectory, "extension")),
+  allowedOrigins: trustedOrigins(),
   extensionWaitMs: EXTENSION_WAIT_MS,
   peerSecret: readPeerSecret(),
   logger: {
