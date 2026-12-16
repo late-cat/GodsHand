@@ -1,0 +1,22 @@
+:root {
+  color-scheme: light dark;
+  --text: #17181c; --muted: #5f6470; --page: #f7f7f8; --panel: #fff; --soft: #f0f1f3; --line: #e3e5e9; --accent: #1f2937; --on-accent: #fff;
+  --on: #15803d; --wait: #b45309; --off: #dc2626; --ring: var(--off);
+}
+@media (prefers-color-scheme: dark) {
+  :root { --text: #f2f3f5; --muted: #a2a7b3; --page: #131417; --panel: #1c1e22; --soft: #26292f; --line: #33363d; --accent: #e8eaee; --on-accent: #17181c; --on: #4ade80; --wait: #fbbf24; --off: #f87171; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--text); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+[data-access="ready"] { --ring: var(--on); } [data-access="waiting"] { --ring: var(--wait); }
+h1, h2, p { margin: 0; } button { font: inherit; color: inherit; cursor: pointer; }
+:focus-visible { outline: 2px solid #3b82f6; outline-offset: 2px; }
+.logo { display: block; flex: none; width: 38px; height: 38px; padding: 4px; border: 2.5px solid var(--ring); border-radius: 50%; background: #1c1e22; transition: border-color .2s; }
+.switch { flex: none; appearance: none; width: 42px; height: 25px; margin: 0; padding: 3px; border: 0; border-radius: 13px; background: #858a96; cursor: pointer; transition: background .15s; }
+.switch::after { content: ""; display: block; width: 19px; height: 19px; border-radius: 50%; background: #fff; transition: transform .15s; }
+.switch:checked, [aria-checked="true"] .switch { background: #16a34a; } .switch:checked::after, [aria-checked="true"] .switch::after { transform: translateX(17px); }
+.btn { padding: 7px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); } .btn:hover { background: var(--soft); }
+code, pre { font: 12.5px/1.5 ui-monospace, Menlo, Consolas, monospace; }
+.copy { display: flex; align-items: center; gap: 8px; } .copy code { flex: 1; min-width: 0; padding: 8px 10px; border-radius: 8px; background: var(--soft); overflow-x: auto; white-space: pre; user-select: all; }
+[hidden] { display: none !important; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }

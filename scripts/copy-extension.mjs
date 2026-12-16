@@ -5,7 +5,7 @@ await rm("dist/extension", { recursive: true, force: true });
 await mkdir("dist/extension", { recursive: true });
 await copyFile("extension/manifest.json", "dist/extension/manifest.json");
 await copyFile("extension/options.html", "dist/extension/options.html");
-await copyFile("extension/review.html", "dist/extension/review.html");
+await copyFile("extension/theme.css", "dist/extension/theme.css");
 await copyFile("extension/session.html", "dist/extension/session.html");
 await copyFile("extension/icon48.png", "dist/extension/icon48.png");
 await copyFile("extension/icon128.png", "dist/extension/icon128.png");
@@ -17,7 +17,7 @@ await build({
   platform: "browser",
   target: "chrome120",
   outfile: "dist/extension/service-worker.js",
-  sourcemap: true,
+  minify: true,
   legalComments: "none",
 });
 
@@ -28,17 +28,17 @@ await build({
   platform: "browser",
   target: "chrome120",
   outfile: "dist/extension/page-agent.js",
-  sourcemap: true,
+  minify: true,
   legalComments: "none",
 });
 
 await build({
-  entryPoints: ["src/extension/options.ts", "src/extension/review.ts", "src/extension/session.ts"],
+  entryPoints: ["src/extension/options.ts", "src/extension/session.ts"],
   bundle: true,
   format: "iife",
   platform: "browser",
   target: "chrome120",
   outdir: "dist/extension",
-  sourcemap: true,
+  minify: true,
   legalComments: "none",
 });

@@ -9,10 +9,9 @@ import {
   parseBridgeMessage,
 } from "../src/protocol.js";
 import { BridgeServer } from "../src/bridge.js";
-import { assertLoopbackHost, isAllowedOrigin, tokensEqual } from "../src/security.js";
+import { assertLoopbackHost, isAllowedOrigin } from "../src/security.js";
 
 const extensionOrigin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
-const pairingToken = "phase-one-token-1234";
 const logger = { info: () => undefined, warn: () => undefined };
 
 const servers: BridgeServer[] = [];
@@ -24,7 +23,6 @@ afterEach(async () => {
 function createServer(): BridgeServer {
   const server = new BridgeServer({
     port: 0,
-    pairingToken,
     allowedOrigins: [extensionOrigin],
     logger,
   });
@@ -59,12 +57,11 @@ async function nextMessage(client: WebSocket): Promise<ReturnType<typeof parseBr
   });
 }
 
-async function pairClient(client: WebSocket, token = pairingToken): Promise<void> {
+async function pairClient(client: WebSocket, clientId = extensionOrigin.slice("chrome-extension://".length)): Promise<void> {
   const hello = createRequest("hello", {
     protocolVersion: 1,
     clientType: "extension",
-    clientId: "test-extension",
-    token,
+    clientId,
     capabilities: ["phase1.ping"],
   });
   client.send(encodeBridgeMessage(hello));
@@ -82,7 +79,6 @@ describe("Phase 1 protocol", () => {
       protocolVersion: 1,
       clientType: "extension",
       clientId: "extension-under-test",
-      token: pairingToken,
       capabilities: ["phase1.ping"],
     });
     expect(parseBridgeMessage(encodeBridgeMessage(request))).toEqual(request);
@@ -102,11 +98,6 @@ describe("Phase 1 security", () => {
     expect(isAllowedOrigin(undefined, [extensionOrigin])).toBe(false);
     expect(() => assertLoopbackHost("0.0.0.0")).toThrowError(/non-loopback/);
   });
-
-  it("compares pairing tokens without exposing their value", () => {
-    expect(tokensEqual(pairingToken, pairingToken)).toBe(true);
-    expect(tokensEqual(pairingToken, "wrong-token")).toBe(false);
-  });
 });
 
 describe("Phase 1 bridge", () => {
@@ -120,14 +111,14 @@ describe("Phase 1 bridge", () => {
       if (message.kind === "request" && message.method === "ping") {
         client.send(encodeBridgeMessage(createSuccessResponse(message, {
           nonce: message.payload.nonce,
-          serverTime: "client-observed",
+          clientTime: "2026-01-01T00:00:00.000Z",
         })));
       }
     });
 
     const result = await server.pingExtension();
     expect(result.connected).toBe(true);
-    expect(result.serverTime).toBe("client-observed");
+    expect(result.clientTime).toBe("2026-01-01T00:00:00.000Z");
     expect(server.health()).toMatchObject({
       connected: true,
       clientType: "extension",
@@ -137,7 +128,6 @@ describe("Phase 1 bridge", () => {
     const healthResponse = await fetch(`http://127.0.0.1:${server.health().port}/healthz`);
     expect(healthResponse.status).toBe(200);
     const healthBody = (await healthResponse.json()) as Record<string, unknown>;
-    expect(healthBody).not.toHaveProperty("pairingToken");
     expect(healthBody.connected).toBe(true);
 
     client.close();
@@ -148,11 +138,11 @@ describe("Phase 1 bridge", () => {
     expect(server.health().connected).toBe(false);
   });
 
-  it("rejects an invalid pairing token", async () => {
+  it("rejects a client whose ID does not match its Origin", async () => {
     const server = createServer();
     const client = await openClient(server);
     const closePromise = new Promise<number>((resolve) => client.once("close", (code) => resolve(code)));
-    await pairClient(client, "not-the-pairing-token").catch(() => undefined);
+    await pairClient(client, "some-other-extension").catch(() => undefined);
     expect(await closePromise).toBe(1008);
     expect(server.health().connected).toBe(false);
   });

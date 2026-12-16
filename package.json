@@ -1,22 +1,28 @@
 {
   "name": "godshand",
-  "version": "0.1.0",
-  "private": true,
-  "description": "Local MCP browser bridge with semantic observation and verified browser execution",
+  "version": "0.2.0",
+  "description": "Lets any MCP code editor see, debug and control the live tabs in your own Chrome",
   "type": "module",
   "bin": {
-    "GodsHand": "./dist/main.js"
+    "godshand": "dist/main.js"
   },
+  "files": [
+    "dist",
+    "!dist/**/*.map",
+    "skills"
+  ],
   "engines": {
     "node": ">=20"
   },
   "scripts": {
+    "prepublishOnly": "npm run clean && npm run build && npm test",
     "build": "tsc -p tsconfig.json && node scripts/copy-extension.mjs",
     "clean": "node scripts/clean.mjs",
     "dev": "tsx src/main.ts",
-    "package": "npm run build && zip -r gods-hand-extension.zip dist/extension/",
+    "package": "npm run build && cd dist/extension && zip -qr ../../gods-hand-extension.zip .",
     "start": "node dist/main.js",
     "test": "vitest run",
+    "test:e2e": "node scripts/e2e.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
@@ -32,5 +38,9 @@
     "tsx": "4.23.15",
     "typescript": "7.0.2",
     "vitest": "5.0.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/late-cat/GodsHand.git"
   }
 }

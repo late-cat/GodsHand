@@ -4,41 +4,61 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>GodsHand settings</title>
+    <link rel="stylesheet" href="theme.css">
     <style>
-      :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
-      body { max-width: 38rem; margin: 2rem auto; padding: 0 1rem; }
-      label { display: block; margin: 1rem 0 0.35rem; font-weight: 600; }
-      input { box-sizing: border-box; width: 100%; padding: 0.6rem; }
-      input[type="checkbox"] { width: auto; margin-right: 0.4rem; }
-      fieldset { margin-top: 1.5rem; padding: 0 1rem 1rem; }
-      button { margin: 1rem 0.5rem 0 0; padding: 0.6rem 1rem; }
-      .help { margin-top: 0.35rem; font-size: 0.9rem; opacity: 0.8; }
-      #status { min-height: 1.5rem; }
+      main { max-width: 680px; margin: 0 auto; padding: 36px 20px 64px; }
+      header { display: flex; align-items: center; gap: 16px; margin-bottom: 28px; } header .logo { width: 56px; height: 56px; padding: 6px; border-width: 3px; }
+      h1 { font-size: 22px; line-height: 1.25; } header p { color: var(--muted); }
+      section { margin-top: 28px; } h2 { margin-bottom: 10px; font-size: 15px; }
+      .panel { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); }
+      .row { display: flex; align-items: center; gap: 16px; padding: 14px 18px; } label.row { cursor: pointer; } .row + .row, .row + details, #tabs .row { border-top: 1px solid var(--line); }
+      .row > span { flex: 1; min-width: 0; } .row b { display: block; font-weight: 600; } small { color: var(--muted); font-size: 13px; }
+      .row .cut { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; } .empty { padding: 16px 18px; color: var(--muted); }
+      .pick { display: flex; flex-wrap: wrap; gap: 6px; padding: 14px 18px 0; } .pick button { padding: 6px 12px; border: 1px solid var(--line); border-radius: 999px; background: none; }
+      .pick button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+      .steps { padding: 14px 18px 18px; } .steps p + .copy { margin: 8px 0 12px; } .steps p { color: var(--muted); } .copy { align-items: flex-start; }
+      .log { display: grid; grid-template-columns: auto 1fr auto; gap: 2px 14px; padding: 14px 18px; max-height: 280px; overflow-y: auto; } .log time { color: var(--muted); font-variant-numeric: tabular-nums; } .log i { font-style: normal; color: var(--off); }
+      .log span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      details { padding: 14px 18px; } summary { cursor: pointer; font-weight: 600; } details label { display: block; margin: 12px 0 6px; } input[type="url"] { width: 100%; padding: 9px 11px; font: inherit; color: inherit; background: var(--page); border: 1px solid var(--line); border-radius: 8px; }
+      .legend { display: flex; flex-wrap: wrap; gap: 8px 22px; margin-top: 12px; color: var(--muted); font-size: 13px; } .legend span { display: flex; align-items: center; gap: 8px; } .dot { width: 15px; height: 15px; border: 3px solid; border-radius: 50%; }
+      #status { position: fixed; left: 50%; bottom: 24px; padding: 9px 16px; border-radius: 10px; background: var(--accent); color: var(--on-accent); transform: translateX(-50%); } #status:empty { display: none; }
     </style>
   </head>
-  <body>
+  <body data-access="off">
     <main>
-      <h1>GodsHand</h1>
-      <p>The extension uses a user-authorized session. Click the toolbar icon on a tab to enable page observation for that tab.</p>
-      <p>Extension ID: <strong id="extension-id"></strong></p>
-      <form id="settings-form">
-        <label for="bridge-url">Broker WebSocket URL</label>
-        <input id="bridge-url" name="bridge-url" type="url" value="ws://127.0.0.1:8765/bridge" autocomplete="off" required>
-        <p class="help">Only ws://127.0.0.1:&lt;port&gt;/bridge is accepted. Queries, fragments, credentials, non-numeric hosts, and other paths are rejected.</p>
+      <header><img class="logo" src="icon128.png" alt=""><div><h1>GodsHand</h1><p id="summary" role="status"></p></div></header>
 
-        <fieldset>
-          <legend>Phase 5 — opt-in capabilities</legend>
-          <label><input id="visual-capture" type="checkbox">Allow redacted screenshots</label>
-          <p class="help">Explicit capture requests may send pixels from the authorized tab to your MCP client and its model. Fields and embedded frames are masked locally. Unmarked text, images, and canvas secrets cannot be detected automatically; use crops/additional masks and avoid sensitive pages.</p>
-          <label><input id="visual-click" type="checkbox">Allow visual click requests</label>
-          <p class="help">Requires screenshot access and a separate local approval for every click. Screenshot coordinates can become stale, especially on animated canvases.</p>
-          <label><input id="page-native" type="checkbox">Allow page-native WebMCP tools</label>
-          <p class="help">Requires a compatible browser/site. Every invocation needs local approval; results stay local until you choose Share result. Website tool descriptions and safety hints are untrusted.</p>
-        </fieldset>
-        <button type="submit">Save settings</button>
-        <p id="status" role="status" aria-live="polite"></p>
-      </form>
-      <p><a href="./review.html" target="_blank" rel="noopener">Review requests and share results</a></p>
+      <section id="connect"><h2>Connect your editor</h2>
+        <div class="panel"><div class="pick" id="editors"></div><div class="steps"><p id="step"></p><div class="copy"><code id="snippet"></code><button class="btn" id="copy">Copy</button></div><p id="after"></p></div></div>
+      </section>
+
+      <section><h2>Tabs</h2>
+        <div class="panel">
+          <label class="row"><span><b>Use localhost tabs automatically</b><small>Pages you are building on this computer work without switching each tab on.</small></span><input class="switch" role="switch" id="autoLocalhost" type="checkbox"></label>
+          <div id="tabs"></div>
+        </div>
+        <div class="legend"><span><i class="dot" style="border-color:#22c55e"></i>Your editor can use the tab</span><span><i class="dot" style="border-color:#f59e0b"></i>On, but no editor connected</span><span><i class="dot" style="border-color:#ef4444"></i>Off</span></div>
+      </section>
+
+      <section><h2>What your editor may do</h2>
+        <div class="panel">
+          <div class="row"><span><b>Read and debug pages</b><small>Page content, console errors and failed requests, only in tabs that are on.</small></span><small>Always on</small></div>
+          <label class="row"><span><b>Click, type and navigate</b><small>Turn off to let it look but not touch.</small></span><input class="switch" role="switch" id="controlEnabled" type="checkbox"></label>
+          <label class="row"><span><b>Take screenshots</b><small>The AI model sees everything visible in the tab, including private information.</small></span><input class="switch" role="switch" id="screenshotsEnabled" type="checkbox"></label>
+          <label class="row"><span><b>Change the computer's volume</b></span><input class="switch" role="switch" id="volumeEnabled" type="checkbox"></label>
+          <label class="row"><span><b>Use the computer's keyboard</b><small>Any key or shortcut in any app, including terminals. Turn on only if you trust the agent and watch what it does.</small></span><input class="switch" role="switch" id="keyboardEnabled" type="checkbox"></label>
+        </div>
+      </section>
+
+      <section><h2>Recent activity</h2><div class="panel" id="activity"></div></section>
+
+      <section><h2>About</h2>
+        <div class="panel">
+          <div class="row"><span><b>Keyboard shortcut</b><small id="shortcut"></small></span><button class="btn" id="shortcuts">Change</button></div>
+          <details><summary>Connection</summary><label for="bridgeUrl">Server address</label><input id="bridgeUrl" type="url" autocomplete="off" spellcheck="false"><p><small>Change this only if you set GODS_HAND_BRIDGE_PORT. Version <span id="version"></span>, extension ID <code id="extension-id"></code></small></p></details>
+        </div>
+      </section>
+      <p id="status" role="status"></p>
     </main>
     <script type="module" src="./options.js"></script>
   </body>

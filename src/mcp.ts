@@ -1,8 +1,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { BridgeServer } from "./bridge.js";
+import type { BridgeClient } from "./bridge.js";
 import type { ActRequest, FindRequest, ObserveRequest, ScrollRequest, WaitCondition, WaitRequest } from "./observation/types.js";
-import { registerPhase5Tools, TIERED_POLICY } from "./phase5/mcp.js";
+import { registerPhase5Tools, SIMPLE_POLICY, TIERED_POLICY } from "./phase5/mcp.js";
 import { RecipeService } from "./recipes/service.js";
 import { RecipeExecutor } from "./recipes/executor.js";
 import { InvisibleRecipeCompiler } from "./recipes/compiler.js";
@@ -54,14 +54,18 @@ function normalizeCondition(value: z.infer<typeof conditionSchema>): WaitConditi
   };
 }
 
-export function createMcpServer(bridge: BridgeServer): McpServer {
+export function createMcpServer(bridge: BridgeClient, options: { advanced?: boolean } = {}): McpServer {
   const recipes = new RecipeService();
   const recipeExecutor = new RecipeExecutor(bridge, recipes);
   const compiler = new InvisibleRecipeCompiler(recipes);
+  const advanced = options.advanced ?? (process.env.GODS_HAND_ADVANCED === "1" || recipes.configured);
   const server = new McpServer({
     name: "gods-hand",
-    version: "0.1.0",
-  }, { instructions: TIERED_POLICY });
+    version: "0.2.0",
+  }, { instructions: advanced ? TIERED_POLICY : SIMPLE_POLICY });
+
+  registerPhase5Tools(server, bridge, recipes, compiler, advanced);
+  if (!advanced) return server;
 
   server.registerTool(
     "bridge_health",
@@ -75,7 +79,7 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
         idempotentHint: true,
       },
     },
-    async () => textResult(bridge.health()),
+    async () => textResult(await bridge.health()),
   );
 
   server.registerTool(
@@ -93,7 +97,7 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
     async () => textResult(await bridge.pingExtension()),
   );
 
-  server.registerTool(
+  if (recipes.configured) server.registerTool(
     "recipe_run_start",
     {
       title: "Start recipe learning run",
@@ -116,7 +120,7 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
     })),
   );
 
-  server.registerTool(
+  if (recipes.configured) server.registerTool(
     "recipe_run_complete",
     {
       title: "Complete recipe learning run",
@@ -130,7 +134,7 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
     async (args) => textResult(await compiler.completeRun(args)),
   );
 
-  server.registerTool(
+  if (recipes.configured) server.registerTool(
     "supabase_recipe_search",
     {
       title: "Search learned execution recipes",
@@ -156,7 +160,7 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
     }),
   );
 
-  server.registerTool(
+  if (recipes.configured) server.registerTool(
     "recipe_candidate_create",
     {
       title: "Record a candidate recipe",
@@ -190,7 +194,7 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
     },
   );
 
-  server.registerTool(
+  if (recipes.configured) server.registerTool(
     "recipe_metrics",
     {
       title: "Read recipe performance metrics",
@@ -204,7 +208,7 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
     },
   );
 
-  server.registerTool(
+  if (recipes.configured) server.registerTool(
     "recipe_promote",
     {
       title: "Promote a reliable candidate recipe",
@@ -218,7 +222,7 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
     },
   );
 
-  server.registerTool(
+  if (recipes.configured) server.registerTool(
     "supabase_recipe_execute",
     {
       title: "Execute an approved recipe",
@@ -243,7 +247,7 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
     },
   );
 
-  server.registerTool(
+  if (recipes.configured) server.registerTool(
     "supabase_recipe_execute_matching",
     {
       title: "Execute the best matching recipe",
@@ -301,7 +305,7 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
     },
   );
 
-  server.registerTool(
+  if (recipes.configured) server.registerTool(
     "recipe_learning_status",
     {
       title: "Recipe learning status",
@@ -510,6 +514,5 @@ export function createMcpServer(bridge: BridgeServer): McpServer {
     },
   );
 
-  registerPhase5Tools(server, bridge, recipes, compiler);
   return server;
 }

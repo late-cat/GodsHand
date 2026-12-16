@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "GodsHand",
-  "version": "0.1.0",
-  "description": "User-authorized semantic browser bridge for the local GodsHand broker.",
+  "version": "0.2.0",
+  "description": "Lets your AI code editor see, use and debug the browser tabs you switch on.",
   "minimum_chrome_version": "120",
   "icons": {
     "48": "icon48.png",
@@ -11,9 +11,12 @@
   "permissions": [
     "storage",
     "scripting",
-    "activeTab",
     "alarms",
     "debugger"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
   ],
   "background": {
     "service_worker": "service-worker.js",
@@ -30,5 +33,13 @@
   "options_page": "options.html",
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'; connect-src 'self' ws://127.0.0.1:*"
+  },
+  "commands": {
+    "toggle-tab": {
+      "suggested_key": {
+        "default": "Alt+Shift+G"
+      },
+      "description": "Switch the current tab on or off"
+    }
   }
 }

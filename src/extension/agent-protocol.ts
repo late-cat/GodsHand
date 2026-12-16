@@ -9,7 +9,7 @@ import type {
 } from "../observation/types.js";
 
 export type AgentMethod = "observe" | "find" | "scroll" | "drag_prepare" | "act_prepare" | "act_logical" | "act_verify" | "wait"
-  | "visual_probe" | "visual_prepare" | "native_tools" | "native_call" | "media_state" | "media_control";
+  | "media_state" | "media_control" | "page_problems" | "page_text" | "page_facts" | "element_inspect" | "find_text" | "focus_info" | "frame_offset";
 
 export interface AgentRequest {
   type: "request";
@@ -44,6 +44,7 @@ export interface AgentReadyMessage {
   title: string;
   readyAt: string;
   agentVersion?: number;
+  framePosition?: number[];
 }
 
 export interface AgentObservePayload extends ObserveOptions {

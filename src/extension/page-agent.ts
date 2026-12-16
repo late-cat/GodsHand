@@ -1,8 +1,8 @@
 import { isEditableElement, SemanticCollector, SemanticResolutionError } from "../observation/semantic.js";
 import { OperationDeadline } from "../deadline.js";
-import { VisualPageProbe } from "../visual/page.js";
-import { PageNativeTools } from "../page-native/adapter.js";
-import type { VisualProbe, Point } from "../phase5/types.js";
+import { redactSecrets } from "../observation/redaction.js";
+import { inspectElement, readPerformance, readStorage } from "../observation/inspect.js";
+import { readPageProblems } from "../observation/problems.js";
 import type {
   ActionRequest,
   ActionResult,
@@ -23,13 +23,15 @@ import type {
 } from "./agent-protocol.js";
 import type { MediaControl, MediaState } from "../observation/types.js";
 
-const GLOBAL_KEY = "__godsHandPageAgentV3";
+const GLOBAL_KEY = "__godsHandPageAgentV5";
 
 interface NativePoint {
   x: number;
   y: number;
   complete: boolean;
   framePath: number[];
+  /** The same point measured inside this frame, for checks against its own document. */
+  local: { x: number; y: number };
 }
 
 interface AgentGlobalState {
@@ -161,17 +163,19 @@ function nativePointForElement(element: Element): NativePoint {
   const framePath: number[] = [];
   let currentWindow: Window = window;
   let complete = true;
+  // Frames from another site cannot be measured from inside; the worker adds their offsets.
 
   try {
     while (currentWindow !== currentWindow.top) {
       const frameElement = currentWindow.frameElement;
-      if (!(frameElement instanceof Element)) {
+      // `instanceof` fails here: the element belongs to the parent page's own classes.
+      if (frameElement?.nodeType !== 1) {
         complete = false;
         break;
       }
       const frameRect = frameElement.getBoundingClientRect();
-      x += frameRect.left;
-      y += frameRect.top;
+      x += frameRect.left + frameElement.clientLeft;
+      y += frameRect.top + frameElement.clientTop;
       const frameIdAttribute = frameElement.getAttribute("data-gods-hand-frame-id");
       const frameId = frameIdAttribute ? Number(frameIdAttribute) : -1;
       framePath.push(Number.isInteger(frameId) && frameId >= 0 ? frameId : -1);
@@ -181,7 +185,47 @@ function nativePointForElement(element: Element): NativePoint {
     complete = false;
   }
 
-  return { x, y, complete, framePath: framePath.reverse() };
+  return { x, y, complete, framePath: framePath.reverse(), local: { x: localX, y: localY } };
+}
+
+/** This frame's position in each ancestor's `frames` list, outermost first. Readable across sites. */
+function framePosition(): number[] {
+  const path: number[] = [];
+  for (let current: Window = window; current !== current.parent; current = current.parent) {
+    const siblings = current.parent.frames;
+    let index = 0;
+    while (index < siblings.length && siblings[index] !== current) index += 1;
+    path.unshift(index);
+  }
+  return path;
+}
+
+function allElements(root: Document | ShadowRoot = document): Element[] {
+  return [...root.querySelectorAll("*")].flatMap((element) => (element.shadowRoot ? [element, ...allElements(element.shadowRoot)] : [element]));
+}
+
+/** For words that are not a control, such as a menu title that reacts to hovering. */
+function findText(wanted: string): { x: number; y: number; name: string } | undefined {
+  const needle = wanted.trim().toLowerCase();
+  const matches = allElements().filter((element) => {
+    if (["SCRIPT", "STYLE", "NOSCRIPT", "OPTION", "TITLE"].includes(element.tagName)) return false;
+    return [...element.childNodes].some((node) => node.nodeType === 3 && node.textContent!.trim().toLowerCase() === needle);
+  }).filter((element) => element.getClientRects().length > 0 && getComputedStyle(element).visibility !== "hidden");
+  if (matches.length !== 1) return undefined;
+  matches[0]!.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  const { x, y } = nativePointForElement(matches[0]!);
+  return { x, y, name: wanted };
+}
+
+/** What typed keys would reach. Space or Enter on a focused button presses it. */
+function focusedControl(): { kind: "editable" | "frame" | "button" | "none"; name: string } {
+  let element = document.activeElement;
+  while (element?.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;
+  if (!element || element === document.body || element === document.documentElement) return { kind: "none", name: "" };
+  const name = (element.getAttribute("aria-label") || element.textContent || element.tagName).replace(/\s+/g, " ").trim().slice(0, 60);
+  if (["IFRAME", "FRAME"].includes(element.tagName)) return { kind: "frame", name };
+  if (isEditableElement(element)) return { kind: "editable", name };
+  return element.matches("button, a[href], summary, input, [role=button], [role=link], [role=menuitem], [role=tab], [role=checkbox], [role=switch]") ? { kind: "button", name } : { kind: "none", name };
 }
 
 function hitTestMatches(element: Element, x: number, y: number): boolean {
@@ -285,8 +329,6 @@ export class AgentInputError extends Error {
 
 class PageAgentRuntime {
   private readonly collector = new SemanticCollector();
-  private visualProbe: VisualPageProbe | null = null;
-  private nativeTools: PageNativeTools | null = null;
   private port: chrome.runtime.Port | null = null;
   private connectionGeneration = 0;
 
@@ -304,8 +346,6 @@ class PageAgentRuntime {
       port.onDisconnect.addListener(() => {
         if (this.port === port) {
           this.port = null;
-          this.nativeTools?.cancelPending();
-          this.visualProbe?.clearTargets();
         }
       });
       port.postMessage({
@@ -313,20 +353,31 @@ class PageAgentRuntime {
         url: location.href,
         title: document.title.slice(0, 200),
         readyAt: new Date().toISOString(),
-        agentVersion: 3,
+        agentVersion: 5,
+        framePosition: framePosition(),
       });
     } catch {
       this.port = null;
     }
   }
 
+  public disconnect(): void {
+    this.port?.disconnect();
+    this.port = null;
+  }
+
   private async handleMessage(port: chrome.runtime.Port, generation: number, message: unknown): Promise<void> {
     if (generation !== this.connectionGeneration || this.port !== port || !isRecord(message)) return;
     if (message.type !== "request" || typeof message.id !== "string" || typeof message.method !== "string") return;
     const request = message as unknown as AgentRequest;
+    // The deadline wrapper replaces error text; keep ours, which tells the model what to do.
+    let original: unknown;
+    const run = async (deadline?: OperationDeadline): Promise<Record<string, unknown>> => {
+      try { return await this.dispatch(request, deadline); } catch (error) { original = error; throw error; }
+    };
     try {
       const deadline = request.deadlineAt === undefined ? undefined : new OperationDeadline(request.deadlineAt);
-      const payload = deadline ? await deadline.run(`agent.${request.method}`, () => this.dispatch(request, deadline)) : await this.dispatch(request);
+      const payload = deadline ? await deadline.run(`agent.${request.method}`, () => run(deadline)) : await run();
       this.send(port, {
         type: "response",
         id: request.id,
@@ -334,7 +385,9 @@ class PageAgentRuntime {
         payload: asRecord(payload),
         ...(request.traceId === undefined ? {} : { traceId: request.traceId }),
       });
-    } catch (error) {
+    } catch (caught) {
+      const timedOut = caught instanceof Error && "code" in caught && caught.code === "OPERATION_TIMEOUT";
+      const error = timedOut ? caught : original ?? caught;
       const details = toAgentError(error);
       const stage = error instanceof Error && "stage" in error ? error.stage : undefined;
       const preInputFailure = ["STALE_SNAPSHOT", "REF_NOT_FOUND", "NOT_ACTIONABLE", "INVALID_ACTION", "INVALID_SCROLL", "NOT_EDITABLE", "OPTION_NOT_FOUND"].includes(details.code);
@@ -358,26 +411,30 @@ class PageAgentRuntime {
   private async dispatch(request: AgentRequest, deadline?: OperationDeadline): Promise<Record<string, unknown>> {
     deadline?.throwIfExpired(`agent.${request.method}`);
     switch (request.method) {
-      case "visual_probe":
-        this.visualProbe ??= new VisualPageProbe();
-        return { probe: this.visualProbe.read({ captureTargets: isRecord(request.payload) && request.payload.captureTargets === true }) };
-      case "visual_prepare": {
-        if (!isRecord(request.payload) || typeof request.payload.actionId !== "string" || !request.payload.actionId || request.payload.actionId.length > 128) {
-          throw new AgentInputError("INVALID_VISUAL_REQUEST", "Invalid visual request");
-        }
-        this.visualProbe ??= new VisualPageProbe();
-        return asRecord(this.visualProbe.preparePoint(request.payload.probe as VisualProbe, request.payload.point as Point, request.payload.actionId));
+      case "find_text":
+        return { match: isRecord(request.payload) && typeof request.payload.text === "string" ? findText(request.payload.text) ?? null : null };
+      case "focus_info":
+        return focusedControl();
+      case "frame_offset": {
+        const child = isRecord(request.payload) ? window.frames[Number(request.payload.index)] : undefined;
+        const frame = allElements().find((element) => "contentWindow" in element && (element as HTMLIFrameElement).contentWindow === child);
+        if (!child || !frame) throw new AgentInputError("FRAME_NOT_FOUND", "the embedded frame is no longer on the page");
+        const before = frame.getBoundingClientRect();
+        if (before.bottom <= 0 || before.top >= innerHeight) frame.scrollIntoView({ block: "center", behavior: "instant" });
+        const rect = frame.getBoundingClientRect();
+        return { x: rect.left + frame.clientLeft, y: rect.top + frame.clientTop };
       }
-      case "native_tools":
-        this.nativeTools ??= new PageNativeTools();
-        return asRecord(await this.nativeTools.discover());
-      case "native_call": {
-        if (!isRecord(request.payload) || typeof request.payload.toolId !== "string" || typeof request.payload.invocationId !== "string" || !isRecord(request.payload.input)) {
-          throw new AgentInputError("INVALID_NATIVE_REQUEST", "Invalid native tool request");
-        }
-        this.nativeTools ??= new PageNativeTools();
-        return this.nativeTools.call({ toolId: request.payload.toolId, invocationId: request.payload.invocationId, input: request.payload.input });
+      case "page_facts":
+        return { storage: readStorage(), performance: readPerformance() };
+      case "element_inspect": {
+        const ref = isRecord(request.payload) ? safeString(request.payload.ref, 128) : undefined;
+        if (!ref) throw new AgentInputError("INVALID_ACTION", "ref is required");
+        return inspectElement(this.collector.resolve(ref).element);
       }
+      case "page_text":
+        return { text: redactSecrets((document.body?.innerText ?? "").replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n").trim()) };
+      case "page_problems":
+        return asRecord(readPageProblems());
       case "media_state":
         return { media: this.readMediaState() };
       case "media_control":
@@ -460,7 +517,7 @@ class PageAgentRuntime {
     if (!sourcePoint.complete || !targetPoint.complete) {
       throw new AgentInputError("UNSUPPORTED_FRAME_INPUT", "drag targets must be in the top frame");
     }
-    if (!hitTestMatches(pair.source.element, sourcePoint.x, sourcePoint.y) || !hitTestMatches(pair.target.element, targetPoint.x, targetPoint.y)) {
+    if (!hitTestMatches(pair.source.element, sourcePoint.local.x, sourcePoint.local.y) || !hitTestMatches(pair.target.element, targetPoint.local.x, targetPoint.local.y)) {
       throw new AgentInputError("TARGET_OCCLUDED", "drag target is not the hit-tested element at its action point");
     }
     return {
@@ -491,7 +548,7 @@ class PageAgentRuntime {
     }
     await settleDom();
     const point = nativePointForElement(resolved.element);
-    const hitTest = hitTestMatches(resolved.element, point.x, point.y);
+    const hitTest = hitTestMatches(resolved.element, point.local.x, point.local.y);
     if (!hitTest) {
       throw new AgentInputError("TARGET_OCCLUDED", "target is not the hit-tested element at its click point");
     }
@@ -533,7 +590,7 @@ class PageAgentRuntime {
     // logical actions retain their existing offscreen behavior.
     if (this.collector.isDirty() && resolved.node.state.visible) {
       const point = nativePointForElement(element);
-      if (!hitTestMatches(element, point.x, point.y)) {
+      if (!hitTestMatches(element, point.local.x, point.local.y)) {
         throw new AgentInputError("TARGET_OCCLUDED", "target is not the hit-tested element at its action point");
       }
     }
@@ -548,16 +605,19 @@ class PageAgentRuntime {
         if (request.value === undefined) throw new AgentInputError("INVALID_ACTION", "fill requires value");
         setEditableValue(element, request.value);
         break;
-      case "select":
+      case "select": {
         if (request.value === undefined || !(element instanceof HTMLSelectElement)) {
           throw new AgentInputError("INVALID_ACTION", "select requires a select element and value");
         }
-        if (!Array.from(element.options).some((option) => option.value === request.value)) {
-          throw new AgentInputError("OPTION_NOT_FOUND", "select option does not exist");
-        }
-        element.value = request.value;
+        const wanted = request.value.trim().toLowerCase();
+        const options = Array.from(element.options);
+        const choice = options.find((option) => option.value === request.value)
+          ?? options.find((option) => option.label.trim().toLowerCase() === wanted);
+        if (!choice) throw new AgentInputError("OPTION_NOT_FOUND", `No such option. Available: ${options.map((option) => option.label.trim()).join(", ")}`);
+        choice.selected = true;
         dispatchInputEvents(element, "insertReplacementText");
         break;
+      }
       case "press":
         if (!request.key) throw new AgentInputError("INVALID_ACTION", "press requires key");
         logicalPress(element, request.key);
@@ -727,6 +787,10 @@ if (existing) {
 } else {
   const runtime = new PageAgentRuntime();
   const state: AgentGlobalState = { reconnect: () => runtime.connect() };
+  // Chrome closes the port of a page it keeps for Back and Forward, without telling
+  // the page. Dropping it first lets the restored page connect again.
+  window.addEventListener("pagehide", () => runtime.disconnect());
+  window.addEventListener("pageshow", (event) => { if (event.persisted) runtime.connect(); });
   scope[GLOBAL_KEY] = state;
   runtime.connect();
 }

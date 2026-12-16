@@ -3,9 +3,10 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { BridgeServer } from "./bridge.js";
 import { createMcpServer } from "./mcp.js";
 import { parseAllowedOrigins } from "./security.js";
+import { npxCommand, setup } from "./setup.js";
+import { readPeerSecret, SharedBridge } from "./shared-bridge.js";
 
 const moduleDirectory = dirname(fileURLToPath(import.meta.url));
 for (const envPath of [join(process.cwd(), ".env"), join(moduleDirectory, "../.env")]) {
@@ -15,8 +16,7 @@ for (const envPath of [join(process.cwd(), ".env"), join(moduleDirectory, "../.e
   }
 }
 
-const PORT_RETRY_COUNT = 20;
-const PORT_RETRY_DELAY_MS = 100;
+const EXTENSION_WAIT_MS = 35_000;
 
 function readPort(value: string | undefined): number {
   const port = Number(value ?? "8765");
@@ -26,36 +26,21 @@ function readPort(value: string | undefined): number {
   return port;
 }
 
-function sleep(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
-
-if (process.argv[2] === "init") {
-  import("node:crypto").then(({ randomBytes }) => {
-    const token = randomBytes(24).toString("hex");
-    console.log("God's Hand Setup Wizard");
-    console.log("=======================\n");
-    console.log("No token needed! Just add this exact configuration block to your MCP Client (OmniRush, Claude Desktop, Cursor):\n");
-    console.log(JSON.stringify({
-      mcpServers: {
-        "gods-hand": {
-          command: "npx",
-          args: ["-y", "godshand"]
-        }
-      }
-    }, null, 2));
-    console.log("\nReady! Your agent will now have superhuman browser control.\n");
-    process.exit(0);
-  });
+if (process.argv[2] === "setup" || process.argv[2] === "init") {
+  // An npx run lives in a cache that gets cleared, so point editors at npx itself.
+  const self = fileURLToPath(import.meta.url);
+  const server = /[\\/]_npx[\\/]/.test(self) ? npxCommand() : { command: process.execPath, args: [self] };
+  await setup(process.argv[3], server, join(moduleDirectory, "../skills"));
 } else {
-  startServer();
+  await startServer();
 }
 
 async function startServer() {
-const allowedOrigins = parseAllowedOrigins(process.env.GODS_HAND_ALLOWED_ORIGINS);
-const bridge = new BridgeServer({
+const bridge = new SharedBridge({
   port: readPort(process.env.GODS_HAND_BRIDGE_PORT),
-  allowedOrigins,
+  allowedOrigins: parseAllowedOrigins(process.env.GODS_HAND_ALLOWED_ORIGINS, join(moduleDirectory, "extension")),
+  extensionWaitMs: EXTENSION_WAIT_MS,
+  peerSecret: readPeerSecret(),
   logger: {
     info: (...args: unknown[]) => console.error(...args),
     warn: (...args: unknown[]) => console.error(...args),
@@ -95,22 +80,8 @@ process.stdin.once("close", () => requestShutdown("stdio closed"));
 stdioTransport.onclose = () => requestShutdown("MCP transport closed");
 
 try {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await bridge.start();
-      break;
-    } catch (error) {
-      const isPortBusy = typeof error === "object" && error !== null && "code" in error && error.code === "EADDRINUSE";
-      if (!isPortBusy || attempt >= PORT_RETRY_COUNT - 1) {
-        throw new Error(
-          isPortBusy
-            ? `bridge port ${process.env.GODS_HAND_BRIDGE_PORT ?? "8765"} is still in use; stop the previous God's Hand broker before retrying`
-            : error instanceof Error ? error.message : "unable to start God's Hand broker",
-        );
-      }
-      await sleep(PORT_RETRY_DELAY_MS);
-    }
-  }
+  // The port is settled in the background; tools explain themselves if it never is.
+  bridge.start();
   await mcpServer.connect(stdioTransport);
 } catch (error) {
   console.error(error instanceof Error ? error.message : "God's Hand broker failed to start");

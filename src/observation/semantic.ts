@@ -118,6 +118,13 @@ function textFromReferencedLabels(element: Element): string {
     .join(" ");
 }
 
+/** A label often wraps its control; a dropdown's options are not part of its name. */
+function labelOwnText(label: Element): string {
+  const copy = label.cloneNode(true) as Element;
+  for (const control of copy.querySelectorAll("select, textarea, input, button, script, style")) control.remove();
+  return copy.textContent ?? "";
+}
+
 function getAccessibleName(element: Element, role: string): string {
   const ariaLabel = normalize(element.getAttribute("aria-label"));
   if (ariaLabel) return ariaLabel;
@@ -127,7 +134,7 @@ function getAccessibleName(element: Element, role: string): string {
 
   const input = element as HTMLInputElement;
   const labels = "labels" in input ? input.labels : null;
-  const labelText = labels ? normalize(Array.from(labels).map((label) => label.textContent ?? "").join(" ")) : "";
+  const labelText = labels ? normalize(Array.from(labels).map(labelOwnText).join(" ")) : "";
   if (labelText) return labelText;
 
   const tagName = element.tagName.toLowerCase();
@@ -200,8 +207,8 @@ function getActions(element: Element, role: string): SemanticAction[] {
   const actions: SemanticAction[] = [];
   const tagName = element.tagName.toLowerCase();
   if (
-    ["a", "button", "summary", "checkbox", "radio", "option", "menuitem", "tab"].includes(role) ||
-    ["a", "button", "summary"].includes(tagName)
+    ["a", "link", "button", "summary", "checkbox", "radio", "option", "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "switch", "combobox", "textbox", "searchbox", "slider", "spinbutton", "treeitem"].includes(role) ||
+    ["a", "button", "summary", "input", "textarea", "select"].includes(tagName) || isContentEditable(element)
   ) {
     actions.push("click");
   }

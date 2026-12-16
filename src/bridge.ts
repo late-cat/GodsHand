@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import type { Duplex } from "node:stream";
@@ -61,7 +61,18 @@ export interface BridgeServerOptions {
   maxInflightRequests?: number;
   maxBufferedOutputBytes?: number;
   shutdownTimeoutMs?: number;
+  /** How long after startup or a disconnect a request may wait for the extension to (re)connect. */
+  extensionWaitMs?: number;
+  /** Shared by this user's God's Hand processes. Without it, `/peer` is disabled. */
+  peerSecret?: string;
   logger?: Pick<Console, "info" | "warn">;
+}
+
+/** What the MCP tools need, whether this process owns the port or relays to one that does. */
+export interface BridgeClient {
+  health(): BridgeHealth | Promise<BridgeHealth>;
+  pingExtension(): Promise<ExtensionPingResult>;
+  requestExtension<M extends Exclude<BridgeMethod, "hello">>(method: M, payload: BridgePayloadByMethod[M]): Promise<Record<string, unknown>>;
 }
 
 export interface BridgeHealth {
@@ -258,6 +269,11 @@ export class BridgeServer {
   private readonly maxInflightRequests: number;
   private readonly maxBufferedOutputBytes: number;
   private readonly shutdownTimeoutMs: number;
+  private readonly extensionWaitMs: number;
+  private readonly peerSecret: string | undefined;
+  private readonly peers = new Set<WebSocket>();
+  private readonly extensionWaiters = new Set<() => void>();
+  private disconnectedAtMs = 0;
   private readonly logger: Pick<Console, "info" | "warn">;
   private startedAt = 0;
   private readonly httpServer: HttpServer;
@@ -311,6 +327,8 @@ export class BridgeServer {
       "shutdownTimeoutMs",
       MAX_SHUTDOWN_TIMEOUT_MS,
     );
+    this.extensionWaitMs = Math.min(Math.max(0, options.extensionWaitMs ?? 0), MAX_TIMEOUT_MS);
+    this.peerSecret = options.peerSecret;
     this.logger = options.logger ?? STDERR_LOGGER;
 
     this.httpServer = createServer((request, response) => this.handleHttpRequest(request, response));
@@ -404,6 +422,8 @@ export class BridgeServer {
   private async performClose(): Promise<void> {
     this.stopping = true;
     this.lifecycleState = "stopping";
+    this.releaseExtensionWaiters();
+    for (const peer of this.peers) this.closeSocket(peer, 1001, "bridge shutdown");
 
     if (this.startPromise) {
       await this.startPromise.catch(() => undefined);
@@ -445,6 +465,7 @@ export class BridgeServer {
     for (const connection of connections) {
       this.terminateSocket(connection.socket);
     }
+    for (const peer of this.peers) this.terminateSocket(peer);
     for (const socket of this.httpSockets) {
       socket.destroy();
     }
@@ -615,16 +636,88 @@ export class BridgeServer {
     method: M,
     payload: BridgePayloadByMethod[M],
   ): Promise<Record<string, unknown>> {
+    await this.waitForExtension();
     const connection = this.activeConnection;
     if (
       this.stopping ||
       !connection?.authenticated ||
       connection.socket.readyState !== WebSocket.OPEN
     ) {
-      throw new BridgeRequestError("EXTENSION_NOT_CONNECTED", "extension is not ready");
+      throw new BridgeRequestError("EXTENSION_NOT_CONNECTED", "The God's Hand Chrome extension is not connected. Open Chrome and check that GodsHand is installed and switched on at chrome://extensions");
     }
     const traceId = randomUUID();
     return this.sendRequest(connection, createRequest(method, payload, undefined, traceId));
+  }
+
+  private extensionReady(): boolean {
+    return this.activeConnection?.authenticated === true && this.activeConnection.socket.readyState === WebSocket.OPEN;
+  }
+
+  /**
+   * The extension polls for this server, so right after startup or a drop it is
+   * usually seconds away. Past that window it is absent, and callers fail at once.
+   */
+  private async waitForExtension(): Promise<void> {
+    if (this.extensionReady() || this.stopping || this.extensionWaitMs === 0) return;
+    const remaining = Math.max(this.startedAt, this.disconnectedAtMs) + this.extensionWaitMs - Date.now();
+    if (remaining <= 0) return;
+    await new Promise<void>((resolve) => {
+      const done = (): void => { clearTimeout(timer); this.extensionWaiters.delete(done); resolve(); };
+      const timer = setTimeout(done, remaining);
+      this.extensionWaiters.add(done);
+    });
+  }
+
+  private releaseExtensionWaiters(): void {
+    for (const release of [...this.extensionWaiters]) release();
+  }
+
+  /** Other God's Hand processes of the same user. Browsers always send Origin, so web pages cannot reach this. */
+  private handlePeerUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void {
+    const supplied = Buffer.from(typeof request.headers.authorization === "string" ? request.headers.authorization : "");
+    const expected = Buffer.from(`Bearer ${this.peerSecret ?? ""}`);
+    if (this.peerSecret === undefined || request.headers.origin !== undefined ||
+      supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+      this.rejectUpgrade(socket, 403);
+      return;
+    }
+    if (this.peers.size >= this.maxConnections) {
+      this.rejectUpgrade(socket, 503);
+      return;
+    }
+    this.webSocketServer.handleUpgrade(request, socket, head, (peer) => {
+      this.peers.add(peer);
+      peer.on("close", () => this.peers.delete(peer));
+      peer.on("error", () => undefined);
+      peer.on("message", (data: RawData) => { void this.handlePeerMessage(peer, rawDataToText(data)); });
+    });
+  }
+
+  private async handlePeerMessage(peer: WebSocket, text: string): Promise<void> {
+    let id: unknown;
+    let reply: Record<string, unknown>;
+    try {
+      const message = JSON.parse(text) as Record<string, unknown>;
+      id = message.id;
+      let payload: unknown;
+      if (message.op === "health") payload = this.health();
+      else if (message.op === "ping") payload = await this.pingExtension();
+      else {
+        // Re-read through the normal protocol parser so a peer gets no looser validation.
+        const request = parseBridgeMessage(JSON.stringify({ kind: "request", id: randomUUID(), method: message.method, payload: message.payload }));
+        if (request.kind !== "request" || request.method === "hello") throw new BridgeProtocolError("UNKNOWN_METHOD", "Unknown bridge method");
+        payload = await this.requestExtension(request.method, request.payload as never);
+      }
+      reply = { id, ok: true, payload };
+    } catch (error) {
+      const details = error as Partial<BridgeRequestError>;
+      reply = { id, ok: false, error: {
+        code: typeof details.code === "string" ? details.code : "BRIDGE_REQUEST_FAILED",
+        message: error instanceof Error ? error.message : "bridge request failed",
+        stage: details.stage, inputMayHaveBeenDispatched: details.inputMayHaveBeenDispatched, observability: details.observability,
+      } };
+    }
+    if (peer.readyState === WebSocket.OPEN) peer.send(JSON.stringify(reply));
   }
 
   private handleHttpRequest(request: IncomingMessage, response: ServerResponse): void {
@@ -663,6 +756,10 @@ export class BridgeServer {
     }
     if (!this.isValidHttpHost(request)) {
       this.rejectUpgrade(socket, 400);
+      return;
+    }
+    if (request.url === "/peer") {
+      this.handlePeerUpgrade(request, socket, head);
       return;
     }
     if (request.url !== "/bridge") {
@@ -838,6 +935,7 @@ export class BridgeServer {
         serverName: "gods-hand-broker",
         capabilities: ["ping", "health"],
       });
+      this.releaseExtensionWaiters();
       return;
     }
 
@@ -980,7 +1078,10 @@ export class BridgeServer {
     if (this.activeConnection === connection) {
       this.activeConnection = null;
     }
-    if (wasAuthenticated) this.disconnectedAt = diagnosticTimestamp();
+    if (wasAuthenticated) {
+      this.disconnectedAtMs = Date.now();
+      this.disconnectedAt = diagnosticTimestamp(this.disconnectedAtMs);
+    }
     this.recordClose(code, Buffer.isBuffer(reason) ? reason.toString("utf8") : reason);
     this.rejectPendingForSocket(
       connection.socket,

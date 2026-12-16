@@ -5,7 +5,6 @@ import {
   type InputEvent, type InputModifiers, type InputMouseButton, type NormalizedInputKey,
 } from "../input/events.js";
 import type { NativeInputPlan } from "../observation/types.js";
-import type { VisualProbe } from "../phase5/types.js";
 
 export interface InputOptions { deadline?: OperationDeadline; signal?: AbortSignal }
 export interface KeyInputOptions extends InputOptions { code?: string; modifiers?: InputModifiers }
@@ -14,7 +13,11 @@ export interface MouseInputOptions extends InputOptions { modifiers?: InputModif
 export interface ClickInputOptions extends MouseInputOptions { holdMs?: number; button?: InputMouseButton }
 export interface PointerPathPoint { atMs: number; x: number; y: number }
 export interface DebuggerDetachEvent { tabId: number; reason: string; controllerInitiated: boolean }
-export interface DebuggerControllerOptions { onDetach?: (event: DebuggerDetachEvent) => void }
+export interface DebuggerControllerOptions {
+  onDetach?: (event: DebuggerDetachEvent) => void;
+  /** Top-level target events only; child frames have their own session. */
+  onEvent?: (tabId: number, method: string, params: Record<string, unknown>) => void;
+}
 export interface InputCleanupResult {
   status: "completed" | "not_required" | "skipped_detached" | "failed";
   releasedKeys: number;
@@ -32,6 +35,8 @@ interface HeldState {
   x: number;
   y: number;
   uncertain: boolean;
+  /** Chrome hands HTML5 drags to the operating system unless they are intercepted and replayed. */
+  drag?: { data: unknown; entered: boolean };
 }
 interface InputOperation {
   tabId: number;
@@ -52,6 +57,15 @@ const CLEANUP_COMMAND_CAP_MS = 250;
 // and convenience holds have the stricter ten-second validation limit.
 const HELD_SAFETY_MS = MAX_SEQUENCE_MS;
 const buttonBits: Record<InputMouseButton, number> = { left: 1, right: 2, middle: 4, back: 8, forward: 16 };
+
+/** macOS runs editing shortcuts from the app menu, which synthetic keys bypass, so name the command. */
+function macEditingCommands(code: string, modifiers: number): { commands?: string[] } {
+  if (modifiers === 4) {
+    const command = ({ KeyA: "selectAll", KeyC: "copy", KeyV: "paste", KeyX: "cut", KeyZ: "undo" } as Record<string, string>)[code];
+    return command === undefined ? {} : { commands: [command] };
+  }
+  return modifiers === 12 && code === "KeyZ" ? { commands: ["redo"] } : {};
+}
 
 function safeCode(error: unknown, fallback: string): string {
   const value = error instanceof Error && "code" in error ? error.code : undefined;
@@ -152,6 +166,10 @@ export class DebuggerController {
   // Unlike bounded waits, these entries survive timeout/abort and context loss.
   // No cleanup or newer input may overtake a command that can still execute.
   private readonly physicalInputs = new Map<number, Set<Promise<unknown>>>();
+  // An alert or confirm box holds back the acknowledgement of the click that
+  // opened it until someone answers, so its appearance settles that click.
+  private readonly openDialogs = new Set<number>();
+  private readonly dialogWaiters = new Map<number, Set<() => void>>();
 
   public constructor(options: DebuggerControllerOptions = {}) {
     chrome.debugger.onDetach.addListener((source, reason) => {
@@ -163,6 +181,7 @@ export class DebuggerController {
       options.onDetach?.({ tabId: source.tabId, reason, controllerInitiated });
     });
     chrome.debugger.onEvent.addListener((source, method, params) => {
+      if (source.tabId !== undefined && (source as DebuggerEventSource).sessionId === undefined) options.onEvent?.(source.tabId, method, (params ?? {}) as Record<string, unknown>);
       void this.handleEvent(source, method, params as Record<string, unknown> | undefined);
     });
   }
@@ -179,6 +198,21 @@ export class DebuggerController {
     const wasAttached = this.attachedTabs.has(tabId);
     this.forgetAttachment(tabId);
     if (wasAttached) await this.lateDetach(tabId);
+  }
+
+  /** Same as above for a tab being debugged: input state resets, but the
+   * connection survives so errors thrown while the new page loads are seen. */
+  public resetInputContext(tabId: number): void {
+    if (!this.attachedTabs.has(tabId)) return;
+    this.forgetAttachment(tabId);
+    this.attachedTabs.add(tabId);
+    this.revokedTabs.delete(tabId);
+  }
+
+  /** Read-only CDP query for an attached tab. */
+  public async query(tabId: number, method: string, params?: Record<string, unknown>, options: InputOptions = {}): Promise<unknown> {
+    const deadline = options.deadline ?? OperationDeadline.after(INPUT_BUDGET_MS);
+    return this.readCommand(tabId, this.generation(tabId), method, params, deadline, options.signal, "cdp.query");
   }
 
   /** Explicit attach is the caller's authorization boundary after a revocation. */
@@ -215,28 +249,6 @@ export class DebuggerController {
     }
   }
 
-  /** Captures only this authorized tab's viewport. Caller MUST redact before export. */
-  public async captureViewport(tabId: number, probe: VisualProbe, options: InputOptions = {}): Promise<string> {
-    const deadline = options.deadline ?? OperationDeadline.after(INPUT_BUDGET_MS);
-    await this.ensureAttached(tabId, deadline, options.signal);
-    const generation = this.generation(tabId);
-    const metrics = await this.readCommand(tabId, generation, "Page.getLayoutMetrics", undefined, deadline, options.signal, "cdp.capture.metrics") as {
-      cssVisualViewport?: { pageX: number; pageY: number; scale: number };
-    } | undefined;
-    const viewport = metrics?.cssVisualViewport;
-    if (!viewport || Math.abs(viewport.pageX - probe.scrollX) > 1 || Math.abs(viewport.pageY - probe.scrollY) > 1 || Math.abs(viewport.scale - 1) > 0.001) {
-      throw new CdpInputError("VISUAL_VIEWPORT_CHANGED", "Capture viewport no longer matches the privacy scan", { stage: "cdp.capture.metrics" });
-    }
-    const response = await this.readCommand(tabId, generation, "Page.captureScreenshot", {
-      format: "png", fromSurface: true, captureBeyondViewport: false,
-      clip: { x: probe.scrollX, y: probe.scrollY, width: probe.viewport.width, height: probe.viewport.height, scale: 1 },
-    }, deadline, options.signal, "cdp.capture.screenshot") as { data?: unknown } | undefined;
-    if (typeof response?.data !== "string" || response.data.length === 0 || response.data.length > 32 * 1024 * 1024) {
-      throw new CdpInputError("VISUAL_CAPTURE_FAILED", "Viewport screenshot is unavailable or exceeds the local limit", { stage: "cdp.capture.screenshot" });
-    }
-    return response.data;
-  }
-
   public async click(tabId: number, plan: NativeInputPlan, guard?: () => Promise<void>, options: ClickInputOptions = {}): Promise<void> {
     if (!plan.complete || plan.coordinateSpace !== "top-viewport-css-px") return;
     this.validateEvent({ type: "mouseDown", atMs: 0, x: plan.x, y: plan.y, button: options.button ?? "left", ...(options.modifiers === undefined ? {} : { modifiers: options.modifiers }) });
@@ -250,6 +262,54 @@ export class DebuggerController {
       await waitUntil(performance.now() + holdMs, op, "cdp.click.hold");
       await this.buttonUp(op, plan.x, plan.y, options.button ?? "left", options.modifiers);
     }, INPUT_BUDGET_MS + holdMs);
+  }
+
+  /** One to three clicks at a point, reported to the page as a single, double or triple click. */
+  public async clickAt(tabId: number, x: number, y: number, options: MouseInputOptions & { button: InputMouseButton; count: number }): Promise<void> {
+    this.validateEvent({ type: "mouseDown", atMs: 0, x, y, button: options.button });
+    await this.inputOperation(tabId, "cdp.click", options, async (op) => {
+      await this.move(op, x, y, options.modifiers);
+      for (let click = 1; click <= options.count; click += 1) {
+        await this.buttonDown(op, x, y, options.button, options.modifiers, click);
+        await this.buttonUp(op, x, y, options.button, options.modifiers, click);
+        if (this.openDialogs.has(tabId)) return;
+      }
+    });
+  }
+
+  /** Types as a keyboard would, so games, editors and autocomplete see each key. */
+  public async typeKeys(tabId: number, text: string, options: InputOptions = {}): Promise<void> {
+    this.validateText(text);
+    await this.inputOperation(tabId, "cdp.typeKeys", options, async (op) => {
+      const characters = Array.from(text.replace(/\r\n?/g, "\n"));
+      if (characters.length > 400) { await this.insertText(op, text); return; }
+      for (const character of characters) {
+        const key = character === "\n" ? "Enter" : character === "\t" ? "Tab" : character;
+        // Letters outside the keyboard map, such as é or 你, arrive as composed text.
+        if (normalizeInputKey(key).code === "Unidentified") { await this.insertText(op, character); continue; }
+        await this.down(op, key, {});
+        await this.up(op, key, {});
+      }
+    });
+  }
+
+  /** A drag with intermediate moves and no timing contract, for drag libraries that need a distance and a pause. */
+  public async dragSmoothly(tabId: number, from: { x: number; y: number }, to: { x: number; y: number }, options: MouseInputOptions = {}): Promise<void> {
+    this.validateEvent({ type: "mouseDown", atMs: 0, ...from, button: "left" });
+    this.validateEvent({ type: "mouseMove", atMs: 0, ...to });
+    const steps = 12;
+    await this.inputOperation(tabId, "cdp.drag", options, async (op) => {
+      const pause = (ms: number): Promise<void> => waitUntil(performance.now() + ms, op, "cdp.drag.wait");
+      await this.move(op, from.x, from.y, options.modifiers);
+      await this.buttonDown(op, from.x, from.y, "left", options.modifiers);
+      await pause(80);
+      for (let step = 1; step <= steps; step += 1) {
+        await this.move(op, from.x + (to.x - from.x) * step / steps, from.y + (to.y - from.y) * step / steps, options.modifiers);
+        await pause(16);
+      }
+      await pause(80);
+      await this.buttonUp(op, to.x, to.y, "left", options.modifiers);
+    });
   }
 
   public async mouseMove(tabId: number, x: number, y: number, options: MouseInputOptions = {}): Promise<void> {
@@ -430,6 +490,11 @@ export class DebuggerController {
         result.releasedKeys += 1;
       }
     }
+    if (state.buttons.has("left")) {
+      if (state.drag) await release("Input.dispatchDragEvent", { type: "dragCancel", x: state.x, y: state.y, data: state.drag.data });
+      delete state.drag;
+      await release("Input.setInterceptDrags", { enabled: false });
+    }
     for (const [button, held] of [...state.buttons.entries()].reverse()) {
       clearTimeout(held.timer);
       if (await release("Input.dispatchMouseEvent", {
@@ -461,6 +526,7 @@ export class DebuggerController {
     for (const held of state?.keys.values() ?? []) clearTimeout(held.timer);
     for (const held of state?.buttons.values() ?? []) clearTimeout(held.timer);
     this.held.delete(tabId);
+    this.openDialogs.delete(tabId);
     for (const [id, child] of this.childSessions) if (child.tabId === tabId) this.childSessions.delete(id);
   }
 
@@ -499,6 +565,9 @@ export class DebuggerController {
         autoAttach: true, waitForDebuggerOnStart: false, flatten: true,
         filter: [{ type: "iframe", exclude: false }],
       }, deadline, signal, "cdp.attach.configure");
+      // Chrome stalls the first mouse event by five seconds on a page it considers
+      // hidden, which includes any window covered by the user's editor.
+      await this.readCommand(tabId, generation, "Emulation.setFocusEmulationEnabled", { enabled: true }, deadline, signal, "cdp.attach.configure").catch(() => undefined);
     } catch (error) {
       this.revokedTabs.add(tabId);
       if (didAttach && !this.detaching.has(tabId)) await this.lateDetach(tabId);
@@ -528,7 +597,13 @@ export class DebuggerController {
   }
 
   private hasPhysicalInput(tabId: number): boolean { return Boolean(this.physicalInputs.get(tabId)?.size); }
-  private trackPhysicalInput<T>(tabId: number, physical: Promise<T>): Promise<T> {
+  private trackPhysicalInput(tabId: number, command: Promise<unknown>): Promise<unknown> {
+    const waiters = this.dialogWaiters.get(tabId) ?? new Set();
+    this.dialogWaiters.set(tabId, waiters);
+    let opened: () => void = () => undefined;
+    const dialog = new Promise<void>((resolve) => { opened = resolve; waiters.add(resolve); });
+    const physical = Promise.race([command, dialog]).finally(() => waiters.delete(opened));
+    void command.catch(() => undefined);
     let pending = this.physicalInputs.get(tabId);
     if (!pending) { pending = new Set(); this.physicalInputs.set(tabId, pending); }
     pending.add(physical);
@@ -695,44 +770,64 @@ export class DebuggerController {
       key: effective, code: key.code, windowsVirtualKeyCode: key.windowsVirtualKeyCode,
       nativeVirtualKeyCode: key.nativeVirtualKeyCode, modifiers, location: key.location,
       isKeypad: key.isKeypad, autoRepeat: false,
+      ...(direction === "keyDown" && this.isMac() ? macEditingCommands(key.code, modifiers) : {}),
       ...(direction === "keyDown" && text !== undefined ? { text, unmodifiedText: key.key === "Enter" ? "\r" : key.unmodifiedKey } : {}),
     };
   }
   private async move(op: InputOperation, x: number, y: number, modifiers?: InputModifiers): Promise<void> {
     const state = this.state(op);
     state.x = x; state.y = y;
+    if (state.drag) { await this.dragOver(op, state, x, y, modifiers); return; }
     await this.sendInput(op, "Input.dispatchMouseEvent", {
       type: "mouseMoved", x, y, buttons: this.buttons(state),
       button: state.buttons.keys().next().value ?? "none",
       modifiers: this.modifiers(state, modifiers), pointerType: "mouse",
     }, "cdp.mouseMove.dispatch");
   }
-  private async buttonDown(op: InputOperation, x: number, y: number, button: InputMouseButton, modifiers?: InputModifiers): Promise<void> {
+  private async dragOver(op: InputOperation, state: HeldState, x: number, y: number, modifiers?: InputModifiers): Promise<void> {
+    const drag = state.drag!;
+    const event = { x, y, data: drag.data, modifiers: this.modifiers(state, modifiers) };
+    if (!drag.entered) { drag.entered = true; await this.sendInput(op, "Input.dispatchDragEvent", { type: "dragEnter", ...event }, "cdp.drag.enter"); }
+    await this.sendInput(op, "Input.dispatchDragEvent", { type: "dragOver", ...event }, "cdp.drag.over");
+  }
+  /** Only while this tool holds the button, so the user's own drags stay untouched. */
+  private async interceptDrags(op: InputOperation, enabled: boolean): Promise<void> {
+    await this.readCommand(op.tabId, op.generation, "Input.setInterceptDrags", { enabled }, op.deadline, op.signal, "cdp.drag.intercept").catch(() => undefined);
+  }
+  private async buttonDown(op: InputOperation, x: number, y: number, button: InputMouseButton, modifiers?: InputModifiers, clickCount = 1): Promise<void> {
     const state = this.state(op);
     if (state.buttons.has(button)) throw new CdpInputError("CDP_BUTTON_ALREADY_HELD", "Mouse button is already held", { stage: "cdp.mouseDown.prepare" });
     if (state.keys.size + state.buttons.size >= 16) throw new CdpInputError("CDP_HELD_INPUT_LIMIT", "Too many held inputs", { stage: "cdp.mouseDown.prepare" });
     state.x = x; state.y = y;
+    if (button === "left") await this.interceptDrags(op, true);
     const held = { timer: this.safetyTimer(op.tabId, op.generation) };
     state.buttons.set(button, held);
     try {
       await this.sendInput(op, "Input.dispatchMouseEvent", {
         type: "mousePressed", x, y, button, buttons: this.buttons(state),
-        modifiers: this.modifiers(state, modifiers), clickCount: 1, pointerType: "mouse",
+        modifiers: this.modifiers(state, modifiers), clickCount, pointerType: "mouse",
       }, "cdp.mouseDown.dispatch");
     } catch (error) {
       if (error instanceof CdpInputError && !error.inputMayHaveBeenDispatched) { clearTimeout(held.timer); state.buttons.delete(button); }
       throw error;
     }
   }
-  private async buttonUp(op: InputOperation, x: number, y: number, button: InputMouseButton, modifiers?: InputModifiers): Promise<void> {
+  private async buttonUp(op: InputOperation, x: number, y: number, button: InputMouseButton, modifiers?: InputModifiers, clickCount = 1): Promise<void> {
     const state = this.state(op);
     const held = state.buttons.get(button);
     if (!held) throw new CdpInputError("CDP_BUTTON_NOT_HELD", "Mouse release has no matching down", { stage: "cdp.mouseUp.prepare" });
     state.x = x; state.y = y;
+    if (button === "left" && state.drag) {
+      const { data } = state.drag;
+      await this.dragOver(op, state, x, y, modifiers);
+      delete state.drag;
+      await this.sendInput(op, "Input.dispatchDragEvent", { type: "drop", x, y, data, modifiers: this.modifiers(state, modifiers) }, "cdp.drag.drop");
+    }
     await this.sendInput(op, "Input.dispatchMouseEvent", {
       type: "mouseReleased", x, y, button, buttons: this.buttons(state) & ~buttonBits[button],
-      modifiers: this.modifiers(state, modifiers), clickCount: 1, pointerType: "mouse",
+      modifiers: this.modifiers(state, modifiers), clickCount, pointerType: "mouse",
     }, "cdp.mouseUp.dispatch");
+    if (button === "left" && !this.openDialogs.has(op.tabId)) await this.interceptDrags(op, false);
     clearTimeout(held.timer);
     if (state.buttons.get(button) === held) state.buttons.delete(button);
   }
@@ -796,6 +891,17 @@ export class DebuggerController {
 
   private async handleEvent(source: DebuggerEventSource, method: string, params?: Record<string, unknown>): Promise<void> {
     if (source.tabId === undefined || !params) return;
+    if (method === "Page.javascriptDialogOpening") {
+      this.openDialogs.add(source.tabId);
+      for (const opened of this.dialogWaiters.get(source.tabId) ?? []) opened();
+      return;
+    }
+    if (method === "Page.javascriptDialogClosed") { this.openDialogs.delete(source.tabId); return; }
+    if (method === "Input.dragIntercepted") {
+      const state = this.held.get(source.tabId);
+      if (state?.buttons.has("left")) state.drag = { data: params.data, entered: false };
+      return;
+    }
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
     if (!sessionId) return;
     if (method === "Target.detachedFromTarget") { this.childSessions.delete(sessionId); return; }

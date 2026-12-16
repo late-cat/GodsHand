@@ -3,7 +3,11 @@ export interface TabSession {
   origin: string | null;
   authorizedAt: string;
   epoch: string;
+  /** "tab": the user switched this tab on, so access follows it to any site.
+   * "local": switched on automatically, and only while it shows a local page. */
+  scope: AccessScope;
 }
+export type AccessScope = "tab" | "local";
 
 export interface TabSessionMetadata {
   title: string;
@@ -21,6 +25,8 @@ export interface TabSessionList {
 
 export interface TabSessionManagerOptions {
   onRevoke?: (session: TabSession, reason: string) => Promise<void> | void;
+  /** Access or selection changed for this tab. */
+  onChange?: (tabId: number) => Promise<void> | void;
 }
 
 interface Revocation {
@@ -67,6 +73,17 @@ function originFromUrl(value: string | undefined): string | null {
   }
 }
 
+/** Development servers on this machine. Matches the manifest's host permissions. */
+export function isLocalUrl(value: string | null | undefined): boolean {
+  if (!value) return false;
+  try {
+    const { protocol, hostname } = new URL(value);
+    return (protocol === "http:" || protocol === "https:") && (hostname === "localhost" || hostname === "127.0.0.1" || (protocol === "http:" && hostname.endsWith(".localhost")));
+  } catch {
+    return false;
+  }
+}
+
 function validOrigin(value: unknown): value is string | null {
   return value === null || (typeof value === "string" && value.length <= 2048 && originFromUrl(value) === value);
 }
@@ -84,6 +101,7 @@ function storedSession(value: unknown, legacy = false): TabSession | undefined {
     origin: value.origin,
     authorizedAt: value.authorizedAt,
     epoch: legacy ? crypto.randomUUID() : value.epoch as string,
+    scope: value.scope === "local" ? "local" : "tab",
   };
 }
 
@@ -116,6 +134,7 @@ export class TabSessionManager {
   private readonly sessions = new Map<number, TabSession>();
   private readonly revocations = new Map<number, Revocation>();
   private readonly onRevoke: TabSessionManagerOptions["onRevoke"];
+  private readonly onChange: TabSessionManagerOptions["onChange"];
   private restorePromise: Promise<void> | undefined;
   private restored = false;
   private transitionTail: Promise<void> = Promise.resolve();
@@ -123,6 +142,7 @@ export class TabSessionManager {
 
   constructor(options: TabSessionManagerOptions = {}) {
     this.onRevoke = options.onRevoke;
+    this.onChange = options.onChange;
     // Register synchronously so MV3 can wake the worker for these lifecycle events.
     chrome.tabs.onRemoved.addListener((tabId) => {
       void this.disable(tabId, "TAB_CLOSED").catch(() => undefined);
@@ -132,7 +152,7 @@ export class TabSessionManager {
       void this.transition(async () => {
         const session = this.sessions.get(tabId);
         if (!session) return;
-        if (change.url !== undefined && originFromUrl(change.url) !== session.origin) {
+        if (change.url !== undefined && session.scope === "local" && !isLocalUrl(change.url)) {
           await this.revoke(session, "ORIGIN_CHANGED");
         } else {
           await this.validate(session);
@@ -151,11 +171,14 @@ export class TabSessionManager {
   }
 
   /** Enable adds access; it selects the tab only when there is no selected target. */
-  enable(tabId: number): Promise<TabSession> {
+  enable(tabId: number, scope: AccessScope = "tab"): Promise<TabSession> {
     return this.transition(async () => {
       requireTabId(tabId);
       const existing = this.sessions.get(tabId);
-      if (existing && await this.validate(existing)) return { ...existing };
+      if (existing && await this.validate(existing)) {
+        if (scope === "tab" && existing.scope !== "tab") { existing.scope = "tab"; await this.persist(); }
+        return { ...existing };
+      }
       let tab: chrome.tabs.Tab;
       try {
         tab = await chrome.tabs.get(tabId);
@@ -167,7 +190,7 @@ export class TabSessionManager {
       if (tab.pendingUrl && originFromUrl(tab.pendingUrl) !== origin) {
         throw sessionError("TAB_NAVIGATING", "Wait for navigation to finish before enabling this tab");
       }
-      const session: TabSession = { tabId, origin, authorizedAt: new Date().toISOString(), epoch: crypto.randomUUID() };
+      const session: TabSession = { tabId, origin, authorizedAt: new Date().toISOString(), epoch: crypto.randomUUID(), scope };
       const previousSelection = this.selection;
       const previousRevocation = this.revocations.get(tabId);
       this.sessions.set(tabId, session);
@@ -217,6 +240,12 @@ export class TabSessionManager {
 
   resolve(tabId?: number): Promise<TabSession> {
     return this.transition(async () => ({ ...await this.resolveCurrent(tabId) }));
+  }
+
+  /** Tabs the user explicitly turned off stay off until they turn them on again. */
+  async blockedByUser(tabId: number): Promise<boolean> {
+    await this.initialise();
+    return ["USER_DISABLED", "DEBUGGER_DETACHED"].includes(this.revocations.get(tabId)?.reason ?? "");
   }
 
   /** Synchronous snapshot only; runtime operations must use resolve to revalidate access. */
@@ -334,9 +363,6 @@ export class TabSessionManager {
     await Promise.allSettled([
       chrome.storage.session.remove([LEGACY_SESSION_KEY, LEGACY_AUTHORIZED_TAB_KEY]),
       chrome.storage.local.remove(LEGACY_AUTHORIZED_TAB_KEY),
-      // Remove the previous global ON state before applying tab-specific badges.
-      chrome.action.setBadgeText({ text: "" }),
-      chrome.action.setTitle({ title: "GodsHand · access disabled" }),
     ]);
     await Promise.all([...this.sessions.keys(), ...this.revocations.keys()].map((tabId) => this.badge(tabId)));
     for (const entry of revoked) await this.onRevoke?.({ ...entry.session }, entry.reason);
@@ -354,10 +380,9 @@ export class TabSessionManager {
   }
 
   private invalidReason(session: TabSession, tab: chrome.tabs.Tab): string | undefined {
-    const origin = originFromUrl(tab.url);
-    if (!origin || !session.origin) return "ORIGIN_UNAVAILABLE";
-    if (origin !== session.origin || (tab.pendingUrl !== undefined && originFromUrl(tab.pendingUrl) !== session.origin)) return "ORIGIN_CHANGED";
-    return;
+    if (session.scope === "tab") return;
+    if (!originFromUrl(tab.url)) return "ORIGIN_UNAVAILABLE";
+    return isLocalUrl(tab.url) && (!tab.pendingUrl || isLocalUrl(tab.pendingUrl)) ? undefined : "ORIGIN_CHANGED";
   }
 
   private async validate(session: TabSession): Promise<chrome.tabs.Tab | undefined> {
@@ -367,6 +392,11 @@ export class TabSessionManager {
     } catch {
       await this.revoke(session, "TAB_CLOSED");
       return;
+    }
+    const origin = originFromUrl(tab.url);
+    if (origin && origin !== session.origin && (session.scope === "tab" || isLocalUrl(origin))) {
+      session.origin = origin;
+      await this.persist();
     }
     const reason = this.invalidReason(session, tab);
     if (reason) {
@@ -379,11 +409,11 @@ export class TabSessionManager {
   private async resolveCurrent(tabId?: number): Promise<TabSession> {
     if (tabId !== undefined) requireTabId(tabId);
     const target = tabId ?? this.selection;
-    if (target === null) throw sessionError("SESSION_NOT_AUTHORIZED", "Select an enabled tab using the GodsHand toolbar popup");
+    if (target === null) throw sessionError("SESSION_NOT_AUTHORIZED", "No tab is switched on. Ask the user to open the page, click the GodsHand icon and switch it on");
     const session = this.sessions.get(target);
     if (!session || !await this.validate(session)) {
       const reason = this.revocations.get(target)?.reason ?? "NOT_ENABLED";
-      throw sessionError("TAB_NOT_AUTHORIZED", `Enable this tab using the GodsHand toolbar popup (${reason})`);
+      throw sessionError("TAB_NOT_AUTHORIZED", `This tab is switched off (${reason}). Ask the user to click the GodsHand icon on it and switch it on`);
     }
     return session;
   }
@@ -412,16 +442,6 @@ export class TabSessionManager {
   }
 
   private async badge(tabId: number): Promise<void> {
-    const session = this.sessions.get(tabId);
-    const selected = session !== undefined && this.selection === tabId;
-    const reason = this.revocations.get(tabId)?.reason;
-    await Promise.allSettled([
-      chrome.action.setBadgeText({ tabId, text: session ? "ON" : "" }),
-      chrome.action.setBadgeBackgroundColor({ tabId, color: selected ? "#2563eb" : "#15803d" }),
-      chrome.action.setTitle({
-        tabId,
-        title: session ? `GodsHand · access enabled${selected ? " · selected control tab" : ""}` : `GodsHand · access disabled${reason ? ` · ${reason}` : ""}`,
-      }),
-    ]);
+    await this.onChange?.(tabId);
   }
 }

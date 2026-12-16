@@ -1,4 +1,5 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 
 export const LOOPBACK_HOST = "127.0.0.1" as const;
 const CHROME_EXTENSION_ID_PATTERN = /^[a-p]{32}$/;
@@ -10,10 +11,29 @@ export function assertLoopbackHost(host: string): void {
   }
 }
 
-export function parseAllowedOrigins(value: string | undefined): string[] {
+/** Chrome derives an unpacked extension's ID from the absolute path it was loaded from. */
+export function unpackedExtensionOrigin(directory: string): string | undefined {
+  let path: string;
+  try {
+    path = realpathSync(directory);
+  } catch {
+    return undefined;
+  }
+  const bytes = Buffer.from(path, process.platform === "win32" ? "utf16le" : "utf8");
+  const id = createHash("sha256").update(bytes).digest("hex").slice(0, 32)
+    .replace(/./g, (digit) => String.fromCharCode(97 + Number.parseInt(digit, 16)));
+  return `chrome-extension://${id}`;
+}
+
+/**
+ * With no explicit setting, accept the published extension and the unpacked
+ * build shipped next to this server, so neither needs an ID to be copied.
+ */
+export function parseAllowedOrigins(value: string | undefined, unpackedDirectory?: string): string[] {
   const DEFAULT_PUBLIC_EXTENSION_ID = "chrome-extension://khopgbnimbjbmjcnfcpgibenfgkfeida";
   if (typeof value !== "string" || value.trim().length === 0) {
-    return validateAllowedOrigins([DEFAULT_PUBLIC_EXTENSION_ID]);
+    const unpacked = unpackedDirectory === undefined ? undefined : unpackedExtensionOrigin(unpackedDirectory);
+    return validateAllowedOrigins([DEFAULT_PUBLIC_EXTENSION_ID, ...(unpacked === undefined ? [] : [unpacked])]);
   }
 
   const origins = value

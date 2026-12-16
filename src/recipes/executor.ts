@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { BridgeServer } from "../bridge.js";
+import type { BridgeClient } from "../bridge.js";
 import { parsePhase5Payload } from "../phase5/schemas.js";
 import { recipeParametersSchema, recipeStepsSchema, resolveParameter, resolveString, type RecipeExpectedCondition, type RecipeParameters, type RecipeStep } from "./definition.js";
 import { RecipeService } from "./service.js";
@@ -117,7 +117,7 @@ export interface RecipeExecutionRequest {
 }
 
 export class RecipeExecutor {
-  public constructor(private readonly bridge: BridgeServer, private readonly recipes: RecipeService) {}
+  public constructor(private readonly bridge: BridgeClient, private readonly recipes: RecipeService) {}
 
   public async execute(request: RecipeExecutionRequest): Promise<Record<string, unknown>> {
     return this.executeInternal(request, { allowRetired: false, allowFallback: true });
