@@ -64,6 +64,8 @@ export interface BridgeServerOptions {
   shutdownTimeoutMs?: number;
   /** How long after startup or a disconnect a request may wait for the extension to (re)connect. */
   extensionWaitMs?: number;
+  /** Starts the browser when it is closed. Resolves to true if it did. */
+  openBrowser?: () => Promise<boolean>;
   /** Shared by this user's God's Hand processes. Without it, `/peer` is disabled. */
   peerSecret?: string;
   /** This build's version. With onYield, a newer process may ask to take over the port. */
@@ -284,6 +286,7 @@ export class BridgeServer {
   private readonly maxBufferedOutputBytes: number;
   private readonly shutdownTimeoutMs: number;
   private readonly extensionWaitMs: number;
+  private readonly openBrowser: (() => Promise<boolean>) | undefined;
   private readonly peerSecret: string | undefined;
   private readonly version: string | undefined;
   private readonly onYield: (() => void) | undefined;
@@ -343,6 +346,7 @@ export class BridgeServer {
       "shutdownTimeoutMs",
       MAX_SHUTDOWN_TIMEOUT_MS,
     );
+    this.openBrowser = options.openBrowser;
     this.extensionWaitMs = Math.min(Math.max(0, options.extensionWaitMs ?? 0), MAX_TIMEOUT_MS);
     this.peerSecret = options.peerSecret;
     this.version = options.version;
@@ -686,8 +690,9 @@ export class BridgeServer {
    */
   private async waitForExtension(): Promise<void> {
     if (this.extensionReady() || this.stopping || this.extensionWaitMs === 0) return;
-    const remaining = Math.max(this.startedAt, this.disconnectedAtMs) + this.extensionWaitMs - Date.now();
-    if (remaining <= 0) return;
+    const opened = await this.openBrowser?.().catch(() => false);
+    const remaining = opened ? this.extensionWaitMs : Math.max(this.startedAt, this.disconnectedAtMs) + this.extensionWaitMs - Date.now();
+    if (remaining <= 0 || this.extensionReady()) return;
     await new Promise<void>((resolve) => {
       const done = (): void => { clearTimeout(timer); this.extensionWaiters.delete(done); resolve(); };
       const timer = setTimeout(done, remaining);

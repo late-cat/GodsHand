@@ -17,7 +17,7 @@ const children = [];
 
 const PAGE = `<!doctype html><title>Fixture shop</title>
 <style>.key{display:inline-block;width:40px;height:80px;border:1px solid}#box,#drop,#src,#dst{width:80px;height:50px;display:inline-block;border:1px solid}</style>
-<button id=save>Save order</button> <button id=ask>Delete all</button> <button id=dbl>Double</button> <button id=covered style="position:relative">Covered</button><i id=cover style="position:absolute;margin-left:-70px;width:70px;height:24px;background:#0002"></i> <a href="/other" target=_blank>Open report</a> <button onclick="window.open('/other')">Pop out</button>
+<button id=save>Save order</button> <button id=ask>Delete all</button> <button id=dbl>Double</button> <button id=covered style="position:relative">Covered</button><i id=cover style="position:absolute;margin-left:-70px;width:70px;height:24px;background:#0002"></i> <a href="/other" target=_blank>Open report</a> <a href="/slow-story">Slow story</a> <button onclick="window.open('/other')">Pop out</button>
 <label>Size <select id=size><option value=s>Small</option><option value=l>Large</option></select></label> <textarea id=area rows=2 cols=30></textarea> <button id=ok>Count</button> <span id=count>0</span>
 <div id=msg role=alert></div>
 <label>Name <input id=name value="OLD NAME"></label>
@@ -72,6 +72,7 @@ const site = createServer((request, response) => {
   if (request.url === "/never") return; // An advert that never finishes loading.
   if (request.url.startsWith("/lab")) { response.writeHead(200, { "content-type": "text/html" }); response.end(request.url === "/lab" ? LAB : LAB_INSIDE); return; }
   if (request.url === "/slow") { setTimeout(() => response.end("ok"), 700); return; }
+  if (request.url === "/slow-story") { setTimeout(() => { response.writeHead(200, { "content-type": "text/html" }); response.end("<title>Slow story</title><h1>It arrived</h1>"); }, 3_200); return; }
   if (request.url === "/busy") { response.writeHead(200, { "content-type": "text/html" }); response.end(BUSY); return; }
   if (request.url.startsWith("/keys")) { // A piano without any labels, then one labelled with MIDI numbers.
     response.writeHead(200, { "content-type": "text/html" });
@@ -221,6 +222,13 @@ try {
     throw new Error("sequence never finished");
   };
 
+  const worker2 = (await cdp("Target.getTargets")).targetInfos.find(({ type, url }) => type === "service_worker" && url.includes(extensionId));
+  const background = (await cdp("Target.attachToTarget", { targetId: worker2.targetId, flatten: true })).sessionId;
+  await check("does nothing until the user turns it on once", async () => {
+    for (const [tool, args] of [["page_read", {}], ["page_tabs_list", {}], ["page_computer", { action: "open_tab", url: origin }]]) assert.equal((await one.call(tool, args)).errorCode, "GODS_HAND_OFF", tool);
+  });
+  // Most tests below use the stricter mode, where the user switches on tabs one by one.
+  await cdp("Runtime.evaluate", { expression: 'chrome.storage.local.set({ access: "chosen" })', awaitPromise: true }, background); await sleep(300);
   let cursor;
   await check("debugs a localhost tab with no setup, including errors from before it connected", async () => {
     const report = await one.call("page_debug");
@@ -668,6 +676,88 @@ try {
     assert.equal(result.status, "ok", JSON.stringify(result).slice(0, 400));
     assert.equal(Number(await evaluate("count.textContent")), before + 1);
     assert.ok(Date.now() - started < 2_000, `took ${Date.now() - started}ms`);
+  });
+
+  // The main switch: turned on once, then every website without another click.
+  const set = async (values) => { await inPopup(`chrome.storage.local.set(${JSON.stringify(values)})`); await sleep(400); };
+  const on = (host, path = "/") => `${origin.replace("localhost", host)}${path}`;
+  const tabs = () => inPopup("chrome.tabs.query({}).then((all) => all.map(({ id, url = '', active, groupId, windowId }) => ({ id, url, active, groupId, windowId })))");
+  await set({ access: "all", on: true });
+  const agent = mcp("main"); await agent.start();
+  const go = async (action, extra = {}) => {
+    const result = await agent.call("page_computer", { action, ...extra });
+    assert.equal(result.status, "ok", JSON.stringify({ ...result, picture: undefined }).slice(0, 500));
+    return result;
+  };
+  let mail;
+  await check("main switch: uses a website the user already has open, with no click", async () => {
+    const { targetId: opened } = await cdp("Target.createTarget", { url: on("mail.test") }); await sleep(600);
+    await cdp("Target.activateTarget", { targetId: opened }); await sleep(200);
+    mail = (await tabs()).find(({ url }) => url.includes("mail.test")).id;
+    assert.match(await iconTitle(mail), /can use this tab/);
+    const page = await agent.call("page_read");
+    assert.match(page.url, /mail[.]test/, JSON.stringify(page).slice(0, 300));
+    await go("left_click", { target: "Count" });
+  });
+  let mine;
+  await check("main switch: opens, switches and closes tabs by itself, in its own group", async () => {
+    const first = await go("open_tab", { url: on("news.test") });
+    const second = await go("open_tab", { url: on("shop.test") });
+    mine = first.tabId;
+    const all = await tabs();
+    const groups = [first.tabId, second.tabId].map((id) => all.find((tab) => tab.id === id).groupId);
+    assert.ok(groups[0] !== -1 && groups[0] === groups[1], JSON.stringify(all));
+    assert.equal(await inPopup(`chrome.tabGroups.get(${groups[0]}).then(({ title }) => title)`), "Gods Hand");
+    assert.equal(all.find((tab) => tab.id === mail).groupId, -1);
+    const listed = (await agent.call("page_tabs_list")).tabs;
+    assert.ok(listed.some((tab) => tab.tabId === mail && !tab.openedByAgent) && listed.some((tab) => tab.tabId === mine && tab.openedByAgent), JSON.stringify(listed));
+    await agent.call("page_target_select", { tabId: mine });
+    assert.equal((await tabs()).find((tab) => tab.id === mine).active, true);
+    assert.match((await agent.call("page_read")).url, /news[.]test/);
+    await go("navigate", { url: on("shop.test", "/other") });
+    assert.match((await tabs()).find((tab) => tab.id === mine).url, /shop[.]test/, "its own tab is reused");
+    await agent.call("page_target_select", { tabId: second.tabId });
+    await go("close_tab");
+    assert.ok(!(await tabs()).some((tab) => tab.id === second.tabId));
+  });
+  await check("main switch: after a link is clicked, the answer is about the next page, even from a slow server", async () => {
+    await go("navigate", { url: on("news.test") });
+    const clicked = await go("left_click", { target: "Slow story" });
+    assert.match(clicked.now.url, /slow-story/, JSON.stringify(clicked.now));
+    assert.equal((await agent.call("page_read")).title, "Slow story");
+  });
+  await check("main switch: going to another site leaves the user's page alone", async () => {
+    await agent.call("page_target_select", { tabId: mail });
+    const moved = await go("navigate", { url: on("news.test") });
+    assert.notEqual(moved.tabId, mail);
+    assert.match((await tabs()).find((tab) => tab.id === mail).url, /mail[.]test/);
+    assert.equal((await agent.call("page_computer", { action: "close_tab", tabId: mail })).errorCode, "NOT_ALLOWED");
+  });
+  await check("main switch: blocked sites cannot be opened, read, listed or reached by a link", async () => {
+    await set({ blockedSites: ["mail.test", "bank.test"] });
+    assert.match(await iconTitle(mail), /is off/);
+    for (const [tool, args] of [["page_read", { tabId: mail }], ["page_debug", { tabId: mail }], ["page_computer", { action: "screenshot", tabId: mail }], ["page_target_select", { tabId: mail }],
+      ["page_computer", { action: "open_tab", url: on("www.bank.test") }], ["page_computer", { action: "navigate", url: on("login.bank.test") }]]) {
+      assert.equal((await agent.call(tool, args)).errorCode, "SITE_BLOCKED", `${tool} ${JSON.stringify(args)}`);
+    }
+    assert.ok(!JSON.stringify(await agent.call("page_tabs_list")).includes("mail.test"));
+    const inside = (await go("open_tab", { url: on("news.test") })).tabId;
+    await inPopup(`chrome.tabs.update(${inside}, { url: ${JSON.stringify(on("bank.test"))} })`); await sleep(700);
+    assert.equal((await agent.call("page_read", { tabId: inside })).errorCode, "SITE_BLOCKED");
+    await set({ blockedSites: [] });
+    assert.match((await agent.call("page_read", { tabId: mail })).url, /mail[.]test/);
+  });
+  await check("main switch: turning it off stops at once, and it stays as the user left it", async () => {
+    const waiting = agent.call("page_computer", { action: "play", tabId: mail, notes: Array.from({ length: 20 }, (_, i) => ({ at: i * 400, key: "a" })) });
+    await sleep(1_200);
+    const started = Date.now();
+    await set({ on: false });
+    assert.equal((await waiting).status, "failed"); assert.ok(Date.now() - started < 1_500, "kept going");
+    assert.match(await iconTitle(mail), /is off/);
+    assert.equal((await agent.call("page_read")).errorCode, "GODS_HAND_OFF");
+    await set({ on: true });
+    assert.match((await agent.call("page_read", { tabId: mail })).url, /mail[.]test/);
+    assert.equal(await inPopup("chrome.storage.local.get('on').then(({ on }) => on)"), true);
   });
 } finally {
   for (const child of children) child.kill();

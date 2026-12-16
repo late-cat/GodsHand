@@ -11,7 +11,7 @@
       h1 { font-size: 22px; line-height: 1.25; } header p { color: var(--muted); }
       section { margin-top: 28px; } h2 { margin-bottom: 10px; font-size: 15px; }
       .panel { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
-      .row { display: flex; align-items: center; gap: 16px; padding: 14px 18px; } label.row { cursor: pointer; } .row + .row, .row + details, #tabs .row { border-top: 1px solid var(--line); }
+      .row { display: flex; align-items: center; gap: 16px; padding: 14px 18px; } label.row { cursor: pointer; } .row + .row, .row + details, #tabs .row, #blocked .row { border-top: 1px solid var(--line); }
       .row > span { flex: 1; min-width: 0; } .row b { display: block; font-weight: 600; } small { color: var(--muted); font-size: 13px; }
       .row .cut { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; } .empty { padding: 16px 18px; color: var(--muted); }
       .pick { display: flex; flex-wrap: wrap; gap: 6px; padding: 14px 18px 0; } .pick button { padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; background: none; }
@@ -19,7 +19,7 @@
       .steps { padding: 14px 18px 18px; } .steps p + .copy { margin: 8px 0 12px; } .steps p { color: var(--muted); } .copy { align-items: flex-start; }
       .log { display: grid; grid-template-columns: auto 1fr auto; gap: 2px 14px; padding: 14px 18px; max-height: 280px; overflow-y: auto; } .log time { color: var(--muted); font-variant-numeric: tabular-nums; } .log i { font-style: normal; color: var(--off); }
       .log span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      details { padding: 14px 18px; } summary { cursor: pointer; font-weight: 600; } details label { display: block; margin: 12px 0 6px; } input[type="url"] { width: 100%; padding: 9px 11px; font: inherit; color: inherit; background: var(--page); border: 1px solid var(--line); border-radius: 8px; }
+      details { padding: 14px 18px; } summary { cursor: pointer; font-weight: 600; } details label { display: block; margin: 12px 0 6px; } input[type="radio"] { width: 18px; height: 18px; margin: 0; accent-color: var(--on); } form.row { gap: 10px; } input[type="url"], input[type="text"] { width: 100%; padding: 9px 11px; font: inherit; color: inherit; background: var(--page); border: 1px solid var(--line); border-radius: 8px; }
       .legend { display: flex; flex-wrap: wrap; gap: 8px 22px; margin-top: 12px; color: var(--muted); font-size: 13px; } .legend span { display: flex; align-items: center; gap: 8px; } .dot { width: 15px; height: 15px; border: 3px solid; border-radius: 50%; }
       .more { margin-top: 12px; }
       #status { position: fixed; left: 50%; bottom: 24px; padding: 9px 16px; border-radius: 6px; background: var(--accent); color: var(--on-accent); transform: translateX(-50%); } #status:empty { display: none; }
@@ -34,17 +34,28 @@
         <p class="more"><a href="guide/index.html" target="_blank">Read the guide</a></p>
       </section>
 
-      <section><h2>Tabs</h2>
+      <section><h2>Where your editor can work</h2>
         <div class="panel">
-          <label class="row"><span><b>Use localhost tabs automatically</b><small>Pages you are building on this computer work without switching each tab on.</small></span><input class="switch" role="switch" id="autoLocalhost" type="checkbox"></label>
+          <label class="row" data-mode="all"><span><b>Gods Hand is on</b><small>It stays on, also after you restart Chrome, until you turn it off.</small></span><input class="switch" role="switch" id="on" type="checkbox"></label>
+          <label class="row"><span><b>All websites</b><small>The agent opens, switches and uses tabs by itself.</small></span><input type="radio" name="access" value="all"></label>
+          <label class="row"><span><b>Only tabs I choose</b><small>You switch on each tab from the toolbar icon.</small></span><input type="radio" name="access" value="chosen"></label>
+          <label class="row" data-mode="chosen"><span><b>Use localhost tabs automatically</b><small>Pages you are building on this computer work without switching each tab on.</small></span><input class="switch" role="switch" id="autoLocalhost" type="checkbox"></label>
           <div id="tabs"></div>
         </div>
-        <div class="legend"><span><i class="dot" style="border-color:var(--on)"></i>Your editor can use the tab</span><span><i class="dot" style="border-color:var(--wait)"></i>On, but no editor connected</span><span><i class="dot" style="border-color:var(--off)"></i>Off</span></div>
+        <div class="legend"><span><i class="dot" style="border-color:var(--on)"></i>On, and your editor is connected</span><span><i class="dot" style="border-color:var(--wait)"></i>On, but no editor connected</span><span><i class="dot" style="border-color:var(--off)"></i>Off</span></div>
+      </section>
+
+      <section><h2>Blocked sites</h2>
+        <div class="panel">
+          <form class="row" id="block"><input type="text" id="blockSite" placeholder="For example mybank.com" aria-label="Site to block" autocomplete="off" spellcheck="false"><button class="btn">Block</button></form>
+          <div id="blocked"></div>
+        </div>
+        <p class="more"><small>The agent can't open, read or use these sites or anything under them. Good candidates are your bank, email and password manager.</small></p>
       </section>
 
       <section><h2>What your editor may do</h2>
         <div class="panel">
-          <div class="row"><span><b>Read and debug pages</b><small>Page content, console errors and failed requests, only in tabs that are on.</small></span><small>Always on</small></div>
+          <div class="row"><span><b>Read and debug pages</b><small>Page content, console errors and failed requests.</small></span><small>Always on</small></div>
           <label class="row"><span><b>Click, type and navigate</b><small>Turn off to let it look but not touch.</small></span><input class="switch" role="switch" id="controlEnabled" type="checkbox"></label>
           <label class="row"><span><b>Take screenshots</b><small>The AI model sees everything visible in the tab, including private information.</small></span><input class="switch" role="switch" id="screenshotsEnabled" type="checkbox"></label>
           <label class="row"><span><b>Change the computer's volume</b></span><input class="switch" role="switch" id="volumeEnabled" type="checkbox"></label>

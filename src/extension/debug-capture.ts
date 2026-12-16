@@ -158,8 +158,11 @@ export class DebugCapture {
       const tab = this.tabs.get(tabId);
       const last = tab?.traffic ?? 0;
       // Silence while a question is still unanswered is not the end of it.
-      const unanswered = [...tab?.requests.values() ?? []].some((request) => request.startedAt >= since && ["Fetch", "XHR"].includes(request.type ?? "") && !isAdHost(request.url));
-      if (last < since || Date.now() >= end || (!unanswered && Date.now() - last > 300)) return;
+      const open = [...tab?.requests.values() ?? []].filter((request) => request.startedAt >= since && !isAdHost(request.url));
+      const unanswered = open.some(({ type }) => ["Fetch", "XHR", "Document"].includes(type ?? ""));
+      // A link was followed: what the agent wants to see is the next page, not this one.
+      const leaving = open.some(({ type }) => type === "Document");
+      if (last < since || Date.now() >= end + (leaving ? 5_000 : 0) || (!unanswered && Date.now() - last > 300)) return;
       await new Promise((resolve) => setTimeout(resolve, 60));
     }
   }

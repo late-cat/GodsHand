@@ -4,10 +4,11 @@ export interface TabSession {
   authorizedAt: string;
   epoch: string;
   /** "tab": the user switched this tab on, so access follows it to any site.
-   * "local": switched on automatically, and only while it shows a local page. */
+   * "local": switched on automatically, and only while it shows a local page.
+   * "all": covered by the main switch, for as long as that is on. */
   scope: AccessScope;
 }
-export type AccessScope = "tab" | "local";
+export type AccessScope = "tab" | "local" | "all";
 
 export interface TabSessionMetadata {
   title: string;
@@ -24,6 +25,12 @@ export interface TabSessionList {
 }
 
 export interface TabSessionManagerOptions {
+  /** Settles before anything is restored, so old access is judged by the current settings. */
+  ready?: () => Promise<unknown>;
+  /** A reason that overrides every grant, such as a blocked site. */
+  denied?: (url: string | undefined) => string | undefined;
+  /** Whether the main switch covers this page. */
+  covered?: (url: string | undefined) => boolean;
   onRevoke?: (session: TabSession, reason: string) => Promise<void> | void;
   /** Access or selection changed for this tab. */
   onChange?: (tabId: number) => Promise<void> | void;
@@ -101,7 +108,7 @@ function storedSession(value: unknown, legacy = false): TabSession | undefined {
     origin: value.origin,
     authorizedAt: value.authorizedAt,
     epoch: legacy ? crypto.randomUUID() : value.epoch as string,
-    scope: value.scope === "local" ? "local" : "tab",
+    scope: value.scope === "local" || value.scope === "all" ? value.scope : "tab",
   };
 }
 
@@ -135,12 +142,14 @@ export class TabSessionManager {
   private readonly revocations = new Map<number, Revocation>();
   private readonly onRevoke: TabSessionManagerOptions["onRevoke"];
   private readonly onChange: TabSessionManagerOptions["onChange"];
+  private readonly options: TabSessionManagerOptions;
   private restorePromise: Promise<void> | undefined;
   private restored = false;
   private transitionTail: Promise<void> = Promise.resolve();
   private selection: number | null = null;
 
   constructor(options: TabSessionManagerOptions = {}) {
+    this.options = options;
     this.onRevoke = options.onRevoke;
     this.onChange = options.onChange;
     // Register synchronously so MV3 can wake the worker for these lifecycle events.
@@ -238,6 +247,11 @@ export class TabSessionManager {
     });
   }
 
+  /** Applies changed settings to tabs that already have access. */
+  recheck(): Promise<void> {
+    return this.transition(async () => { for (const session of [...this.sessions.values()]) await this.validate(session); });
+  }
+
   resolve(tabId?: number): Promise<TabSession> {
     return this.transition(async () => ({ ...await this.resolveCurrent(tabId) }));
   }
@@ -310,6 +324,7 @@ export class TabSessionManager {
   }
 
   private async restore(): Promise<void> {
+    await this.options.ready?.();
     const [stored, local] = await Promise.all([
       chrome.storage.session.get([REGISTRY_KEY, LEGACY_SESSION_KEY, LEGACY_AUTHORIZED_TAB_KEY]),
       chrome.storage.local.get(LEGACY_AUTHORIZED_TAB_KEY),
@@ -380,8 +395,11 @@ export class TabSessionManager {
   }
 
   private invalidReason(session: TabSession, tab: chrome.tabs.Tab): string | undefined {
+    const denied = this.options.denied?.(tab.url) ?? (tab.pendingUrl ? this.options.denied?.(tab.pendingUrl) : undefined);
+    if (denied) return denied;
     if (session.scope === "tab") return;
     if (!originFromUrl(tab.url)) return "ORIGIN_UNAVAILABLE";
+    if (session.scope === "all") return this.options.covered?.(tab.url) ? undefined : "SWITCHED_OFF";
     return isLocalUrl(tab.url) && (!tab.pendingUrl || isLocalUrl(tab.pendingUrl)) ? undefined : "ORIGIN_CHANGED";
   }
 
@@ -394,7 +412,7 @@ export class TabSessionManager {
       return;
     }
     const origin = originFromUrl(tab.url);
-    if (origin && origin !== session.origin && (session.scope === "tab" || isLocalUrl(origin))) {
+    if (origin && origin !== session.origin && (session.scope !== "local" || isLocalUrl(origin))) {
       session.origin = origin;
       await this.persist();
     }
@@ -409,7 +427,7 @@ export class TabSessionManager {
   private async resolveCurrent(tabId?: number): Promise<TabSession> {
     if (tabId !== undefined) requireTabId(tabId);
     const target = tabId ?? this.selection;
-    if (target === null) throw sessionError("SESSION_NOT_AUTHORIZED", "No tab is switched on. Ask the user to open the page, click the Gods Hand icon and switch it on");
+    if (target === null) throw sessionError("SESSION_NOT_AUTHORIZED", this.options.covered?.("https://example.com/") ? "No web page is open. Open one with page_computer, action open_tab and a full url" : "No tab is switched on. Ask the user to open the page, click the Gods Hand icon and switch it on");
     const session = this.sessions.get(target);
     if (!session || !await this.validate(session)) {
       const reason = this.revocations.get(target)?.reason ?? "NOT_ENABLED";

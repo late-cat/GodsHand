@@ -1,4 +1,4 @@
-# Chrome Web Store listing
+?# Chrome Web Store listing
 
 What to enter at https://chrome.google.com/webstore/devconsole. Upload `gods-hand-extension.zip`, which `npm run package` builds.
 
@@ -6,31 +6,33 @@ What to enter at https://chrome.google.com/webstore/devconsole. Upload `gods-han
 
 **Name** (from the package): Gods Hand. It is short because Chrome shows it in the "started debugging this browser" bar.
 
-**Summary** (from the package): Lets your AI code editor see, use and debug the browser tabs you switch on.
+**Summary** (from the package): Lets your AI code editor open, use and debug websites in your own Chrome.
 
 **Description:**
 
 Your AI editor writes the code, but it can't see what happens in the browser. Gods Hand connects the two.
 
-Switch on a tab, then ask in your editor: "The Save button does nothing on my open tab. Find out why and fix it."
+Turn it on once, then just ask in your editor: "The Save button does nothing on my open tab. Find out why and fix it." Or: "Open YouTube and play some lofi."
 
 WHAT IT CAN DO
 • Debug: console errors, crashes with stack traces, failed requests with the server's answer, and the error text on screen. It can find what blocks a button and which component draws it.
+• Browse: open websites, switch between tabs and work across several of them.
 • Use the page: click, type, fill in forms, scroll, drag, use shortcuts and check the result.
 • Write: formatted text in Google Docs and other web editors.
 • Play: tunes on on-screen pianos.
 
 SET UP ONCE
-1. Add this extension.
+1. Add this extension and turn it on.
 2. Run this in a terminal (Node.js 20 or newer): npx -y godshand setup
 3. Quit your editor and open it again.
-4. Click the Gods Hand icon on a page and switch it on.
 
-Setup connects VS Code, Cursor, Antigravity, Claude Code, Claude Desktop, Windsurf and Gemini CLI. Other editors that support MCP can be added by hand. The guide that opens after installing has the steps for each one.
+Setup connects VS Code, Cursor, Antigravity, Claude Code, Claude Desktop, Windsurf and Gemini CLI. Other editors that support MCP can be added by hand. The guide in the extension has the steps for each one.
 
 YOU STAY IN CONTROL
-• Only the tabs you switch on can be used, plus localhost pages if you leave that setting on.
-• A ring around the icon shows the state of each tab: green means your editor can use it, amber means no editor is connected, red means off.
+• It does nothing until you turn it on. One click turns it off and stops the agent at once.
+• While it is on, the agent can use any website in this browser, including sites where you are signed in. Block the ones it should never open, such as your bank.
+• Prefer to decide tab by tab? Choose "Only tabs I choose" in Settings.
+• A ring around the icon shows the state: green means on and connected, amber means no editor is connected, red means off.
 • You can let the agent look but not touch, turn off screenshots, and see a list of recent activity.
 
 PRIVACY
@@ -48,19 +50,20 @@ While a tab is in use, Chrome shows a bar saying that Gods Hand started debuggin
 
 ## Privacy tab
 
-**Single purpose:** Let the user's own AI code editor view, debug and operate the browser tabs that the user has switched on.
+**Single purpose:** Let the user's own AI code editor view, debug and operate websites in the user's browser while the user has the extension turned on.
 
 **Permission reasons:**
 
-- **debugger:** Reads console errors and failed requests, takes screenshots, and sends clicks and keys to tabs that are switched on. These are the main functions, and no other API provides them.
-- **scripting:** Reads the text and controls of tabs that are switched on.
+- **debugger:** Reads console errors and failed requests, takes screenshots, and sends clicks and keys to the pages the agent works on. These are the main functions, and no other API provides them.
+- **scripting:** Reads the text and controls of the pages the agent works on.
+- **tabGroups:** Keeps the tabs that the agent opens together in a named group, so that the user can tell them from their own.
 - **storage:** Keeps settings and, until Chrome closes, the recent activity list.
 - **alarms:** Reconnects to the editor after Chrome puts the extension to sleep.
-- **Host permission (http and https sites):** The user can switch on any website, and a tab they switched on keeps working when it moves to another site. The contents of tabs that are off are not read.
+- **Host permission (http and https sites):** The user asks their agent to work on websites of their choice, which cannot be known in advance. Nothing is read while the extension is off, and sites that the user blocks are never read.
 
 **Remote code:** No, I am not using remote code.
 
-**Data use:** Tick *Website content*, *User activity* and *Web history* (the address and title of open tabs are checked to show the right status). Pages that the user switches on can hold other kinds of personal information, so also tick *Personally identifiable information*. Tick all three statements at the end.
+**Data use:** Tick *Website content*, *User activity* and *Web history* (the address and title of open tabs are checked to show the right status). The pages an agent works on can hold other kinds of personal information, so also tick *Personally identifiable information*. Tick all three statements at the end.
 
 **Privacy policy URL:** the public address of `docs/privacy.html`. Required. It is not hosted yet, because this repository is private.
 
@@ -68,7 +71,7 @@ While a tab is in use, Chrome shows a bar saying that Gods Hand started debuggin
 
 1. Install Node.js 20 or newer and an editor that supports MCP, for example VS Code.
 2. Run `npx -y godshand setup` in a terminal, then restart the editor.
-3. Open any website, click the Gods Hand icon and turn on the switch. The ring turns green.
-4. In the editor's agent chat, ask: "Use Gods Hand to tell me what's on my open tab".
+3. Turn on the switch on the page that opened after installing, or under the Gods Hand icon. The ring turns green.
+4. In the editor's agent chat, ask: "Use Gods Hand to open Hacker News and tell me the top three stories".
 
 No account or password is needed.

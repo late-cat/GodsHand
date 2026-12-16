@@ -123,5 +123,5 @@ export async function setup(only: string | undefined, server: ServerCommand, ski
   }
   console.log(configured === 0
     ? `No supported editor found. Add this MCP server by hand: ${JSON.stringify({ "gods-hand": server })}`
-    : "\nNext:\n  1. Quit your editor completely and open it again.\n  2. In Chrome, click the Gods Hand icon on a page and switch it on. The ring turns green.\n  3. Ask your editor: Use Gods Hand to tell me what's on my open tab");
+    : "\nNext:\n  1. Quit your editor completely and open it again.\n  2. In Chrome, click the Gods Hand icon and turn it on, if you have not yet. It stays on.\n  3. Ask your editor: Use Gods Hand to open Hacker News and tell me the top three stories");
 }

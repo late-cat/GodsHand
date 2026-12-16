@@ -16,14 +16,16 @@
 <p>Last changed on 17 December 2026.</p>
 
 <h2>What it can read</h2>
-<p>In tabs that are switched on, Gods Hand can read the page's text and controls, take screenshots, and read console messages and details of network requests, including the body of failed responses. Pages on localhost are switched on automatically unless you change that in Settings. It does not read the contents of tabs that are off. It checks the address and title of open tabs to show the right status and to find localhost pages.</p>
+<p>Gods Hand does nothing until you turn it on. While it is on, the agent in your editor can ask it for the titles and addresses of open tabs. On the pages it works on, it can read the text and controls, take screenshots, and read console messages and details of network requests, including the body of failed responses. This includes sites where you are signed in.</p>
+<p>It does not open or read sites that you block. If you choose the mode “Only tabs I choose”, it reads only the tabs you switch on, the tabs the agent opens from those, and localhost pages unless you change that. While it is off, it reads no pages.</p>
+<p>The extension itself also checks the addresses of open tabs, to show the right status on its icon and the name of the site in its popup. These checks stay in the extension.</p>
 
 <h2>Where it goes</h2>
 <p>The extension sends this information only to the Gods Hand program on your own computer, over a local connection. That program passes it to the code editor you connected. <strong>Your editor may send it to its AI provider</strong>, under that provider's privacy policy.</p>
-<p>Before text leaves the browser, Gods Hand leaves out password fields and tries to remove common kinds of keys and tokens. This cannot catch everything, and screenshots are not altered, so do not switch on tabs whose contents your AI provider should not see.</p>
+<p>Before text leaves the browser, Gods Hand leaves out password fields and tries to remove common kinds of keys and tokens. This cannot catch everything, and screenshots are not altered, so block sites whose contents your AI provider should not see.</p>
 
 <h2>What is stored</h2>
-<p>Your settings are kept in Chrome on your computer. The list of switched-on tabs and recent activity is kept until you close Chrome. The activity list does not include the text that was typed. The program on your computer keeps its connection key and the settings that setup adds to your editors.</p>
+<p>Your settings, including blocked sites, are kept in Chrome on your computer. The list of tabs in use and recent activity is kept until you close Chrome. The activity list does not include the text that was typed. The program on your computer keeps its connection key and the settings that setup adds to your editors.</p>
 <p>If you connect your own Supabase database, an optional feature for advanced users, the program also stores reusable steps there. It is off by default.</p>
 
 <h2>What it is not used for</h2>

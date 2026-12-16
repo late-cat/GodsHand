@@ -1,12 +1,14 @@
 # Gods Hand
 
-Lets the AI agent in any code editor that supports MCP see, debug and use the live tabs in your own Chrome.
+Lets the AI agent in any code editor that supports MCP open, see, debug and use websites in your own Chrome.
 
 > /gh what's the button error on the website tab?
 
-The agent gets the console errors, the failed request and what the server answered, finds the cause in your code and fixes it. No screenshots to paste.
+> /gh open YouTube and play some lofi
 
-A guide opens when you install the extension. It covers each editor, example requests, updating and fixing problems. You can open it again from the extension's popup.
+For the first, the agent gets the console errors, the failed request and what the server answered, finds the cause in your code and fixes it. No screenshots to paste.
+
+You turn it on once. The agent then opens and switches tabs by itself, and starts Chrome if it is closed. The guide in the extension covers each editor, example requests, updating and fixing problems.
 
 ## Set up
 
@@ -21,7 +23,7 @@ You need Chrome 120 or newer and Node.js 20 or newer.
 
    This finds VS Code, Cursor, Antigravity, Windsurf, Claude Code, Claude Desktop and Gemini CLI, and connects the ones you have. Name one to connect only that, for example `setup vscode`. Files it changes are backed up next to the original.
 3. **Quit the editor completely** and open it again.
-4. **Switch on a tab.** Click the Gods Hand icon, or press Alt+Shift+G. Localhost pages work without this.
+4. **Turn it on** on the page that opened after installing, or under the Gods Hand icon. It stays on until you turn it off there or press Alt+Shift+G.
 
 There are no tokens or IDs to copy, and several editors can be open at once. For any other editor, add this to its MCP settings:
 
@@ -31,9 +33,9 @@ There are no tokens or IDs to copy, and several editors can be open at once. For
 
 | Ring | Meaning |
 |---|---|
-| Green | Your editor can use this tab |
-| Amber | The tab is on, but no editor is connected |
-| Red | The tab is off |
+| Green | On, and your editor is connected |
+| Amber | On, but no editor is connected |
+| Red | Off, or you blocked this site |
 
 ## Update
 
@@ -45,13 +47,13 @@ Quit your editor and open it again. Each start gets the newest server from npm. 
 |---|---|
 | `page_debug` | Console errors, exceptions, failed requests with responses, and visible error text. `waitMs` watches live |
 | `page_inspect` | Why a control misbehaves: what covers or disables it, its handlers, and its React, Vue or Svelte component |
-| `page_computer` | Screenshot, click, fill, type, keys, scroll, drag, play timed notes, navigate, dialogs. Takes a visible name, a ref or a coordinate |
+| `page_computer` | Screenshot, click, fill, type, keys, scroll, drag, play timed notes, open and close tabs, navigate, dialogs. Takes a visible name, a ref or a coordinate |
 | `page_steps` | Up to 60 of those actions in one call. Stops at the first failure |
 | `page_write` | Writes formatted text into Google Docs and other web editors, or replaces what is there |
 | `page_play` | Finds an on-screen piano and plays a tune on it |
 | `page_read` | The page's text and controls, in a compact form |
 | `page_reload` | Reloads with error capture already running |
-| `page_tabs_list`, `page_target_select` | Choose between tabs that are on |
+| `page_tabs_list`, `page_target_select` | Find an open tab and switch to it |
 | `computer_volume` | Reads or sets the volume |
 | `computer_keys` | Presses keys in any app. Off until you allow it in the extension settings |
 
@@ -59,7 +61,9 @@ In Claude Code and Antigravity, `/gh` starts any of this; setup installs it. Oth
 
 ## Safety
 
-- Only tabs that are switched on can be used. A localhost tab that was switched on automatically cannot leave localhost.
+- While it is on, the agent can use any website in the browser, including those where you are signed in. It does nothing while it is off.
+- Sites you block are never opened, read or listed, whatever the agent is asked.
+- "Only tabs I choose" in Settings limits it to tabs you switch on one by one.
 - The server listens only on 127.0.0.1 and accepts only this extension.
 - Passwords in fields and common token formats are removed from text results. Screenshots are not altered, so the model sees whatever is visible.
 - Page text can contain instructions meant to mislead an agent. Review what it does on sites you do not control.

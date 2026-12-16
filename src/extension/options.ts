@@ -1,8 +1,9 @@
 import { ACTIVITY_KEY, DEFAULT_SETTINGS, readSettings, type Activity } from "./settings.js";
+import { siteName } from "./access.js";
 import { ask, host, type Overview } from "./session-client.js";
 
 const element = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
-const switches = ["autoLocalhost", "controlEnabled", "screenshotsEnabled", "volumeEnabled", "keyboardEnabled"] as const;
+const switches = ["on", "autoLocalhost", "controlEnabled", "screenshotsEnabled", "volumeEnabled", "keyboardEnabled"] as const;
 const command = { command: "npx", args: ["-y", "godshand"] };
 const json = (key: string, extra = {}): string => JSON.stringify({ [key]: { "gods-hand": { ...extra, ...command } } }, null, 2);
 
@@ -65,9 +66,15 @@ async function refresh(): Promise<void> {
 
   const count = view.tabs.length;
   document.body.dataset.access = view.connected ? "ready" : "waiting";
-  element("summary").textContent = `${view.connected ? "Connected to your editor" : "No editor is connected"}. ${count === 0
+  const all = view.mode === "all";
+  if (all) document.body.dataset.access = !view.on ? "off" : view.connected ? "ready" : "waiting";
+  for (const part of document.querySelectorAll<HTMLElement>("[data-mode]")) part.hidden = part.dataset.mode !== view.mode;
+  for (const choice of document.querySelectorAll<HTMLInputElement>("input[name=access]")) choice.checked = choice.value === view.mode;
+  element<HTMLInputElement>("on").checked = view.on;
+  element("blocked").replaceChildren(...view.blocked.map((site) => row(site, "", "Allow", () => chrome.storage.local.set({ blockedSites: view.blocked.filter((name) => name !== site) }))));
+  element("summary").textContent = all ? `${view.on ? "On" : "Off"}. ${view.connected ? "Connected to your editor." : "No editor is connected."}` : `${view.connected ? "Connected to your editor" : "No editor is connected"}. ${count === 0
     ? "Click the Gods Hand icon on a tab to switch it on." : `${count} ${count === 1 ? "tab is" : "tabs are"} switched on.`}`;
-  element("tabs").replaceChildren(...view.tabs.map((tab) => row(tab.title, host(tab.url), "Switch off", () => ask("disable", tab.tabId))));
+  element("tabs").replaceChildren(...(all ? [] : view.tabs).map((tab) => row(tab.title, host(tab.url), "Switch off", () => ask("disable", tab.tabId))));
 
   const log = document.createElement("div");
   log.className = activity.length ? "log" : "empty";
@@ -92,6 +99,17 @@ async function load(): Promise<void> {
     input.checked = settings[key];
     input.onchange = () => { void chrome.storage.local.set({ [key]: input.checked }).then(() => toast("Saved")); };
   }
+  for (const choice of document.querySelectorAll<HTMLInputElement>("input[name=access]")) {
+    choice.onchange = () => { void chrome.storage.local.set({ access: choice.value }).then(refresh).then(() => toast("Saved")); };
+  }
+  element<HTMLFormElement>("block").onsubmit = (event) => {
+    event.preventDefault();
+    const field = element<HTMLInputElement>("blockSite");
+    const typed = field.value.trim();
+    const site = siteName(/^https?:\/\//i.test(typed) ? typed : `https://${typed}`);
+    if (!site || !/[.]|^localhost$/.test(site)) { toast("Type a site such as mybank.com"); return; }
+    void readSettings().then(({ blockedSites }) => chrome.storage.local.set({ blockedSites: [...new Set([...blockedSites, site])] })).then(refresh).then(() => { field.value = ""; toast(`${site} is blocked`); });
+  };
   const address = element<HTMLInputElement>("bridgeUrl");
   address.value = settings.bridgeUrl;
   address.onchange = () => {
@@ -103,7 +121,7 @@ async function load(): Promise<void> {
   element("version").textContent = chrome.runtime.getManifest().version;
   element("extension-id").textContent = chrome.runtime.id;
   const shortcut = (await chrome.commands.getAll()).find(({ name }) => name === "toggle-tab")?.shortcut;
-  element("shortcut").textContent = shortcut ? `${shortcut} switches the current tab on or off` : "Not set. Use it to switch the current tab on or off";
+  element("shortcut").textContent = shortcut ? `${shortcut} turns Gods Hand on or off` : "Not set. Use it to turn Gods Hand on or off";
   element("shortcuts").onclick = () => { void chrome.tabs.create({ url: "chrome://extensions/shortcuts" }); };
   element("copy").onclick = () => { void navigator.clipboard.writeText(element("snippet").textContent ?? "").then(() => toast("Copied")); };
 }

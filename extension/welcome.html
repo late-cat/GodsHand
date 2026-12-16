@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Set up Gods Hand</title>
+    <link rel="icon" href="icon48.png">
+    <link rel="stylesheet" href="theme.css">
+    <style>
+      main { max-width: 620px; margin: 0 auto; padding: 56px 20px 64px; font-size: 15px; }
+      header { display: flex; align-items: center; gap: 16px; margin-bottom: 32px; } header .logo { width: 56px; height: 56px; padding: 6px; border-width: 3px; }
+      h1 { font-size: 24px; line-height: 1.25; } header p, .step p { color: var(--muted); }
+      ol { margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+      .step { padding: 20px 22px; } .step + .step { border-top: 1px solid var(--line); } h2 { margin-bottom: 4px; font-size: 16px; }
+      .row { display: flex; align-items: center; gap: 20px; cursor: pointer; } .row span { flex: 1; } .copy { margin: 12px 0; } .copy code { padding: 10px 12px; font-size: 13.5px; }
+      .step p + p, .row + p { margin-top: 10px; } .ask { margin-top: 10px; padding-left: 14px; border-left: 2px solid var(--line); color: var(--text) !important; } footer { margin-top: 22px; display: flex; gap: 20px; }
+    </style>
+  </head>
+  <body data-access="off">
+    <main>
+      <header><img class="logo" src="icon128.png" alt=""><div><h1>Set up Gods Hand</h1><p>You do this once.</p></div></header>
+      <ol>
+        <li class="step">
+          <label class="row"><span><h2>1. Turn it on</h2><p>It stays on until you turn it off from the toolbar icon.</p></span><input class="switch" role="switch" id="on" type="checkbox" aria-label="Turn Gods Hand on"></label>
+          <p>While it is on, the AI agent in your editor can open tabs, and can read and use any website in this browser, including sites where you are signed in. What it reads goes to your editor, which may send it to its AI provider. You can keep it away from sites you choose, such as your bank.</p>
+        </li>
+        <li class="step"><h2>2. Connect your editor</h2><p>Run this in a terminal. It needs <a href="https://nodejs.org" target="_blank">Node.js 20 or newer</a>.</p>
+          <div class="copy"><code id="command">npx -y godshand setup</code><button class="btn" id="copy">Copy</button></div>
+          <p>Then quit your editor completely and open it again. <span id="state" role="status"></span></p></li>
+        <li class="step"><h2>3. Ask for something</h2><p>In your editor's chat, for example:</p><p class="ask">Use Gods Hand to open Hacker News and tell me the top three stories</p></li>
+      </ol>
+      <footer><a href="guide/index.html">Read the guide</a><a href="guide/privacy.html">Privacy</a></footer>
+    </main>
+    <script type="module" src="./welcome.js"></script>
+  </body>
+</html>

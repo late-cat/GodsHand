@@ -107,6 +107,7 @@ export class ComputerTool {
     let showByDefault = true;
     const extra: Record<string, unknown> = {};
     const began = Date.now();
+    this.acted.set(tabId, began);
     await this.host.exclusive(tabId, async () => {
       if (action === "select") { extra.target = await this.host.select(tabId, request, context); return; }
       if (request.target !== undefined || request.ref !== undefined) {
@@ -220,7 +221,7 @@ export class ComputerTool {
     // sent only where words cannot stand in for it: work by coordinate, and scrolling.
     const picture = request.screenshot ?? (showByDefault && (request.coordinate !== undefined || request.action === "scroll"));
     if (!picture && request.screenshot === false) return result;
-    const actedAt = Date.now() - 50;
+    const actedAt = this.acted.get(tabId) ?? Date.now() - 50;
     await sleep(SETTLE_MS);
     if (!this.host.dialog(tabId)) await this.host.quiet(tabId, actedAt);
     const dialog = this.host.dialog(tabId);
@@ -231,6 +232,7 @@ export class ComputerTool {
     catch (error) { return { ...result, screenshotUnavailable: error instanceof Error ? error.message.slice(0, 200) : "failed" }; }
   }
 
+  private readonly acted = new Map<number, number>();
   private async look(tabId: number, context: RequestContext, region?: { x: number; y: number; width: number; height: number }): Promise<Record<string, unknown>> {
     if (!await this.host.screenshotsAllowed()) fail("FEATURE_DISABLED", "Screenshots are turned off in the Gods Hand extension options");
     const options: InputOptions = { deadline: context.deadline, signal: context.signal };

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Gods Hand guide</title>
-<meta name="description" content="Install Gods Hand, connect your editor, and let its AI agent see, debug and use the browser tabs you choose.">
+<meta name="description" content="Install Gods Hand, connect your editor, and let its AI agent open, read, debug and use websites in your own Chrome.">
 <link rel="icon" href="icon48.png">
 <link rel="stylesheet" href="style.css">
 </head>
@@ -22,26 +22,25 @@
   <a href="privacy.html">Privacy</a>
 </nav>
 <main>
-<h1>Let your code editor see the browser</h1>
-<p class="lead">Gods Hand connects the AI agent in your editor to the Chrome tabs you choose. It can find out why a page is broken, click and type for you, and write into documents.</p>
+<h1>Let your code editor use your browser</h1>
+<p class="lead">Gods Hand connects the AI agent in your editor to your own Chrome. It can open websites, find out why a page is broken, click and type for you, and write into documents.</p>
 
 <h2 id="install">Install</h2>
 <p>You need Chrome and <a href="https://nodejs.org">Node.js 20 or newer</a>. There is no account to create.</p>
 <ol>
-  <li><strong>Add the extension</strong> from the Chrome Web Store.</li>
+  <li><strong>Add the extension</strong> from the Chrome Web Store, and <strong>turn it on</strong> on the page that opens. It stays on until you turn it off.</li>
   <li><strong>Connect your editor.</strong> Open a terminal and run:
     <pre><code>npx -y godshand setup</code></pre>
     It finds the supported editors on your computer and connects them. Your other settings are kept.</li>
   <li><strong>Quit your editor completely</strong> and open it again.</li>
-  <li><strong>Switch on a tab.</strong> Click the Gods Hand icon on the page you want to share and turn on the switch. Pages on <code>localhost</code> are on already.</li>
   <li><strong>Ask for something</strong> in your editor's chat:
-    <blockquote>Use Gods Hand to tell me what's on my open tab</blockquote></li>
+    <blockquote>Use Gods Hand to open Hacker News and tell me the top three stories</blockquote></li>
 </ol>
-<p>The ring around the icon shows the state of the tab you are looking at:</p>
+<p>You do this once. After that, just ask. The agent opens and switches tabs by itself, and starts Chrome if it is closed. The ring around the icon shows the state:</p>
 <div class="scroll"><table>
-  <tr><td class="state"><span class="ring" style="border-color:var(--on)"></span>Green</td><td>Your editor can use this tab</td></tr>
-  <tr><td class="state"><span class="ring" style="border-color:var(--wait)"></span>Amber</td><td>The tab is on, but no editor is connected</td></tr>
-  <tr><td class="state"><span class="ring" style="border-color:var(--off)"></span>Red</td><td>The tab is off</td></tr>
+  <tr><td class="state"><span class="ring" style="border-color:var(--on)"></span>Green</td><td>On, and your editor is connected</td></tr>
+  <tr><td class="state"><span class="ring" style="border-color:var(--wait)"></span>Amber</td><td>On, but no editor is connected</td></tr>
+  <tr><td class="state"><span class="ring" style="border-color:var(--off)"></span>Red</td><td>Off, or you blocked this site</td></tr>
 </table></div>
 
 <h2 id="editors">Editors</h2>
@@ -71,21 +70,25 @@
   <tr><td>Fix a broken page</td><td>The Save button does nothing on my open tab. Find out why and fix it.</td></tr>
   <tr><td>Catch an error live</td><td>Watch the tab while I reproduce the problem.</td></tr>
   <tr><td>Check your work</td><td>Reload the page and make sure there are no errors.</td></tr>
+  <tr><td>Use several sites</td><td>Compare the price of this keyboard on three shops and put the results in a table.</td></tr>
   <tr><td>Fill in a form</td><td>Fill in this form with sample data, but don't send it.</td></tr>
   <tr><td>Write a document</td><td>Add a one-page summary of this project to the open Google Doc, with headings.</td></tr>
-  <tr><td>Find one of many</td><td>Play the video called Sorry, by Justin Bieber.</td></tr>
+  <tr><td>Find something</td><td>Open YouTube and play Sorry by Justin Bieber.</td></tr>
   <tr><td>Play music</td><td>Play Für Elise on the piano in my open tab.</td></tr>
 </table></div>
 <p>When a page is broken, the agent sees console errors, crashes, failed requests with the server's answer, and the error text on screen. You do not need to paste screenshots.</p>
 
 <h2 id="control">Staying in control</h2>
+<p>While Gods Hand is on, the agent can read and use any website in this browser, including sites where you are signed in. These settings limit it:</p>
 <ul>
-  <li><strong>Only the tabs you switch on</strong> can be used. A tab you switched on stays on when it moves to another site. To turn it off, use the same switch, or press <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>G</kbd>.</li>
-  <li><strong>Localhost pages</strong> are shared automatically. You can change that in Settings.</li>
-  <li><strong>Settings</strong> has a switch for clicking and typing, so the agent can look but not touch, and others for screenshots, volume and the keyboard. It also lists recent activity.</li>
+  <li><strong>Turn it off</strong> with the switch under the toolbar icon, or press <kbd>Alt</kbd> <kbd>Shift</kbd> <kbd>G</kbd>. Whatever the agent is doing stops at once.</li>
+  <li><strong>Block sites</strong> it should never open or read, such as your bank, email or password manager. Open the site, click the icon and choose <strong>Block this site</strong>.</li>
+  <li><strong>Only tabs I choose</strong>, in Settings, is the strict mode. The agent can then use only the tabs you switch on one by one, the tabs it opens from those, and localhost pages.</li>
+  <li><strong>Look but not touch:</strong> Settings has switches for clicking and typing, screenshots and volume. It also lists recent activity.</li>
   <li><strong>The computer's keyboard</strong> is off until you allow it, because it lets the agent type in any app.</li>
 </ul>
-<p>While a tab is in use, Chrome shows a bar saying that Gods Hand started debugging this browser. That is Chrome's own notice. <strong>Cancel</strong> on that bar switches the tab off.</p>
+<p>Tabs the agent opens sit together in a tab group called Gods Hand. When it goes to another website, it uses its own tab, so the page you have open stays as it is.</p>
+<p>While a tab is in use, Chrome shows a bar saying that Gods Hand started debugging this browser. That is Chrome's own notice. <strong>Cancel</strong> on that bar turns Gods Hand off.</p>
 <p>Your editor may ask before each action. That is the editor's setting, and most editors let you always allow the <code>gods-hand</code> server.</p>
 
 <h2 id="update">Updating</h2>
@@ -95,8 +98,10 @@
 <h2 id="problems">Fixing problems</h2>
 <h3>The ring stays amber</h3>
 <p>No editor is connected. Make sure that your editor is open and that you restarted it after setup. Then check that <code>gods-hand</code> is in its list of MCP servers.</p>
-<h3>The ring stays red</h3>
-<p>The tab is off. Click the icon and turn on the switch. Chrome's own pages and the Chrome Web Store cannot be switched on.</p>
+<h3>The ring is red</h3>
+<p>Click the icon. Either Gods Hand is off, or you blocked this site.</p>
+<h3>The agent says it cannot use a page</h3>
+<p>Chrome does not let any extension use its own pages, such as settings, or the Chrome Web Store.</p>
 <h3>The agent opens a different browser</h3>
 <p>It chose a tool of its own. Start the request with “Use Gods Hand”.</p>
 <h3>The agent says another editor is running an older version</h3>

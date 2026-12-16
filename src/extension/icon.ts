@@ -4,8 +4,8 @@ export type TabAccess = "ready" | "waiting" | "off";
 export const ACCESS_COLOR: Record<TabAccess, string> = { ready: "#2f9e5f", waiting: "#d48a1f", off: "#cf4238" };
 const TITLE: Record<TabAccess, string> = {
   ready: "Gods Hand is on: your editor can use this tab",
-  waiting: "Gods Hand is on for this tab, but no editor is connected",
-  off: "Gods Hand is off for this tab. Click to switch it on",
+  waiting: "Gods Hand is on, but no editor is connected",
+  off: "Gods Hand is off here. Click to change this",
 };
 const SIZES = [16, 32, 48];
 let logo: Promise<ImageBitmap> | undefined;

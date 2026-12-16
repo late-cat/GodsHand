@@ -31,6 +31,8 @@ import { inspectCode } from "./inspect.js";
 import { ComputerTool } from "./computer.js";
 import { showAccess, type TabAccess } from "./icon.js";
 import { DebugCapture, isAdHost } from "./debug-capture.js";
+import { access, covered, denied, isBlocked, loadAccess, refuse, siteName } from "./access.js";
+import { addAgentTab, cameFrom, forgetAgentTab, isAgentTab, openAgentTab } from "./agent-tabs.js";
 import { isLocalUrl, TabSessionManager } from "./session-manager.js";
 import { InputSequenceRunner, type InputContext } from "./input-runner.js";
 import type { KeyPressRequest } from "../input/events.js";
@@ -86,7 +88,7 @@ let transportGeneration = 0;
 let debuggerController: DebuggerController | null = null;
 /** Set when the files on disk are newer than this running worker, as after a rebuild. */
 let outdated = false;
-const RELOAD_NEEDED = { message: "The Gods Hand extension was updated. Ask the user to click the reload arrow on it at chrome://extensions, then switch the tab on again", code: "EXTENSION_RELOAD_NEEDED" };
+const RELOAD_NEEDED = { message: "The Gods Hand extension was updated. Ask the user to click the reload arrow on it at chrome://extensions", code: "EXTENSION_RELOAD_NEEDED" };
 
 const agentConnections = new Map<string, AgentConnection>();
 const pendingAgentRequests = new Map<string, PendingAgentRequest>();
@@ -97,6 +99,7 @@ const navigatingTabs = new Set<number>();
 const activeRequests = new Map<RequestContext, WebSocket>();
 const actionJournal = new ActionJournal();
 const sessions = new TabSessionManager({
+  ready: loadAccess, denied, covered,
   onChange: (tabId) => refreshIcon(tabId),
   onRevoke: (session, reason) => {
     debugCapture.stop(session.tabId);
@@ -175,8 +178,11 @@ const computer = new ComputerTool({
 
 /** True only if a request sent now would be allowed, so the icon never overpromises. */
 async function tabAccess(tab: chrome.tabs.Tab): Promise<TabAccess> {
-  if (tab.id === undefined || !/^https?:/.test(tab.url ?? "")) return "off";
+  if (tab.id === undefined) return "off";
   await sessions.initialise();
+  // With one switch for everything, the agent can open a page from any tab, even an empty one.
+  if (access.mode === "all" || isBlocked(tab.url)) return denied(tab.url) ? "off" : authenticated ? "ready" : "waiting";
+  if (!/^https?:/.test(tab.url ?? "")) return "off";
   const allowed = sessions.get(tab.id) !== undefined || (isLocalUrl(tab.url) && await autoLocalhost() && !await sessions.blockedByUser(tab.id));
   return !allowed ? "off" : authenticated ? "ready" : "waiting";
 }
@@ -187,7 +193,7 @@ async function refreshIcon(tabId: number): Promise<void> {
 }
 
 async function refreshAllIcons(): Promise<void> {
-  await showAccess("off");
+  await showAccess(access.mode !== "all" || !access.on ? "off" : authenticated ? "ready" : "waiting");
   for (const tab of await chrome.tabs.query({})) if (tab.id !== undefined) void refreshIcon(tab.id).catch(() => undefined);
 }
 
@@ -745,6 +751,8 @@ function getDebuggerController(): DebuggerController {
     debugCapture.stop(tabId);
     if (lastDetaches.size >= 100 && !lastDetaches.has(tabId)) lastDetaches.delete(lastDetaches.keys().next().value!);
     lastDetaches.set(tabId, { reason: ["target_closed", "canceled_by_user"].includes(reason) ? reason : "other", controllerInitiated, at: new Date().toISOString() });
+    // Cancel on Chrome's debugging bar is the user saying stop.
+    if (!controllerInitiated && reason === "canceled_by_user" && access.mode === "all") { void chrome.storage.local.set({ on: false }); return; }
     if (!controllerInitiated && sessions.get(tabId)) void sessions.disable(tabId, "DEBUGGER_DETACHED").catch(() => undefined);
   } });
   return debuggerController;
@@ -769,6 +777,14 @@ async function sessionStatus(requestedTabId?: number, context?: RequestContext):
 
 async function listTabs(context?: RequestContext): Promise<Record<string, unknown>> {
   const listing = await stage(context, "session.list", () => sessions.list());
+  if (access.mode === "all") {
+    const viewing = (await viewedTab())?.id;
+    const open = (await chrome.tabs.query({})).filter((tab) => tab.id !== undefined && covered(tab.url)).sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0)).slice(0, 80);
+    return { selectedTabId: listing.selectedTabId, tabs: await Promise.all(open.map(async (tab) => ({
+      tabId: tab.id, title: (tab.title ?? "").slice(0, 100), url: `${originFromUrl(tab.url) ?? ""}${new URL(tab.url!).pathname}`.slice(0, 200), origin: originFromUrl(tab.url),
+      ...(tab.id === viewing ? { userIsViewing: true } : {}), ...(await isAgentTab(tab.id!) ? { openedByAgent: true } : {}),
+    }))) };
+  }
   return { ...listing, tabs: listing.tabs.map((tab) => ({ ...tab,
     agentReady: findAgent(tab.tabId, 0) !== undefined && !navigatingTabs.has(tab.tabId),
     debuggerAttached: debuggerController?.isAttached(tab.tabId) === true,
@@ -827,9 +843,40 @@ async function allowLocalTab(tab: chrome.tabs.Tab | undefined): Promise<boolean>
   return true;
 }
 
+async function viewedTab(): Promise<chrome.tabs.Tab | undefined> {
+  return (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0];
+}
+
+/** With the main switch on, any website the user has not blocked is ready as soon as it is needed. */
+async function allowCoveredTab(tab: chrome.tabs.Tab | undefined): Promise<boolean> {
+  if (tab?.id === undefined || !covered(tab.url)) return false;
+  const tabId = tab.id;
+  // A page on its way to another site is granted once it gets there.
+  for (let attempt = 0; attempt < 30 && tab?.pendingUrl && originFromUrl(tab.pendingUrl) !== originFromUrl(tab.url); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    tab = await chrome.tabs.get(tabId).catch(() => undefined);
+  }
+  if (!tab || !covered(tab.url)) return false;
+  await sessions.enable(tabId, "all");
+  return true;
+}
+
 /** Gives a request a usable tab when the user has not chosen one by hand. */
 async function prepareTarget(requestedTabId: number | undefined): Promise<void> {
   await sessions.initialise();
+  await loadAccess();
+  if (access.mode === "all") {
+    if (!access.on) throw refuse("SWITCHED_OFF");
+    if (sessions.get(requestedTabId)) return;
+    const tab = requestedTabId === undefined ? await viewedTab() : await chrome.tabs.get(requestedTabId).catch(() => undefined);
+    if (requestedTabId !== undefined && isBlocked(tab?.url)) throw refuse("SITE_BLOCKED", tab?.url);
+    if (await allowCoveredTab(tab)) await sessions.select(tab!.id!);
+    return;
+  }
+  if (requestedTabId !== undefined) {
+    const url = (await chrome.tabs.get(requestedTabId).catch(() => undefined))?.url;
+    if (isBlocked(url)) throw refuse("SITE_BLOCKED", url);
+  }
   if (sessions.get(requestedTabId) || !await autoLocalhost()) return;
   if (requestedTabId !== undefined) { await allowLocalTab(await chrome.tabs.get(requestedTabId).catch(() => undefined)); return; }
   for (const tab of await localTabs()) if (await allowLocalTab(tab)) return;
@@ -838,8 +885,10 @@ async function prepareTarget(requestedTabId: number | undefined): Promise<void> 
 /** "The website tab" means the one the user is looking at, then the selected one. */
 async function debugTarget(requestedTabId: number | undefined, context: RequestContext): Promise<number> {
   if (requestedTabId === undefined) {
-    const [viewed] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    if (viewed?.id !== undefined && (sessions.get(viewed.id) || (await autoLocalhost() && await allowLocalTab(viewed)))) {
+    const viewed = await viewedTab();
+    // Answering about some other page would be wrong, so say why this one is not read.
+    if (isBlocked(viewed?.url)) throw refuse("SITE_BLOCKED", viewed?.url);
+    if (viewed?.id !== undefined && (sessions.get(viewed.id) || await allowCoveredTab(viewed) || (access.mode === "chosen" && await autoLocalhost() && await allowLocalTab(viewed)))) {
       await sessions.select(viewed.id);
       return resolveSessionTab(viewed.id, context);
     }
@@ -890,7 +939,7 @@ async function debugRead(payload: Phase5Payloads["debug_read"], context: Request
   };
 }
 
-async function settleNavigation(tabId: number, context: RequestContext, begin: () => Promise<unknown>): Promise<void> {
+async function settleNavigation(tabId: number, context: RequestContext, begin: () => Promise<unknown>, alreadyOpening = false): Promise<void> {
   await context.run("page.navigate", () => new Promise<void>((resolve, reject) => {
     const finish = (error?: unknown): void => {
       chrome.tabs.onUpdated.removeListener(done);
@@ -904,11 +953,15 @@ async function settleNavigation(tabId: number, context: RequestContext, begin: (
     const startedAt = Date.now();
     const watch = setInterval(() => {
       if (debugCapture.dialog(tabId)) { finish(); return; }
+      // The load may have ended before this began to listen, or the address changed within the page.
+      if (alreadyOpening || Date.now() - startedAt > 600) {
+        void chrome.tabs.get(tabId).then((tab) => { if (tab.status === "complete" && !tab.pendingUrl && tab.url && tab.url !== "about:blank") finish(); }).catch(finish);
+      }
       // Enough of a wait for a page whose adverts keep it "loading".
       if (Date.now() - startedAt < 3_000) return;
       void chrome.scripting.executeScript({ target: { tabId }, func: () => document.readyState, injectImmediately: true })
         .then(([frame]) => { if (frame?.result === "interactive") finish(); }).catch(() => undefined);
-    }, 200);
+    }, 100);
     chrome.tabs.onUpdated.addListener(done);
     context.signal.addEventListener("abort", () => finish(new Error("Navigation was cancelled")), { once: true });
     begin().catch(finish);
@@ -924,7 +977,8 @@ async function navigateTab(tabId: number, request: Phase5Payloads["computer"], c
   try { target = new URL(request.url ?? "", current ?? undefined); }
   catch { throw Object.assign(new Error("navigate needs a valid url"), { code: "INVALID_INPUT" }); }
   if (!/^https?:$/.test(target.protocol)) throw Object.assign(new Error("Only http and https pages can be opened"), { code: "INVALID_INPUT" });
-  if (sessions.get(tabId)?.scope !== "tab" && !isLocalUrl(target.href)) {
+  if (isBlocked(target.href)) throw refuse("SITE_BLOCKED", target.href);
+  if (sessions.get(tabId)?.scope === "local" && !isLocalUrl(target.href)) {
     throw Object.assign(new Error("This localhost tab was switched on automatically, so it can only open local pages. Ask the user to click the Gods Hand icon on it and switch it on to go further"), { code: "ORIGIN_NOT_ALLOWED" });
   }
   await settleNavigation(tabId, context, () => chrome.tabs.update(tabId, { url: target.href }));
@@ -1083,12 +1137,13 @@ async function adoptOpenedTabs(tabId: number, since: number): Promise<{ usable: 
     const site = siteOf(tab.url);
     if (opener !== tabId) front = opener;
     // A page may open anything when clicked. Follow only what the click was for.
-    if (!scope || !/^https?:/.test(tab.url ?? "") || (scope === "local" && !isLocalUrl(tab.url)) || (site !== own && site !== promised)) {
+    if (!scope || !/^https?:/.test(tab.url ?? "") || (scope === "local" && !isLocalUrl(tab.url)) || isBlocked(tab.url) || (site !== own && site !== promised)) {
       ignored.push(site || "an empty page");
       continue;
     }
     await sessions.enable(id, scope);
     await sessions.select(id);
+    if (await isAgentTab(tabId)) await addAgentTab(id, tabId);
     usable.push(id);
   }
   if (usable[0] !== undefined) {
@@ -1159,33 +1214,36 @@ async function readPage(payload: Phase5Payloads["read_page"], context: RequestCo
   };
 }
 
-const agentTabs = new Set<number>();
 
-async function openTab(payload: Phase5Payloads["computer"], context: RequestContext): Promise<Record<string, unknown>> {
-  const opener = await resolveSessionTab(undefined, context);
-  const scope = sessions.get(opener)?.scope ?? "local";
+async function openTab(payload: Phase5Payloads["computer"], context: RequestContext, why?: string): Promise<Record<string, unknown>> {
   if (!/^https?:\/\//i.test(payload.url ?? "")) throw Object.assign(new Error("open_tab needs a full http or https url"), { code: "INVALID_INPUT" });
-  if (scope !== "tab" && !isLocalUrl(payload.url)) throw Object.assign(new Error("Only local pages can be opened until the user switches this tab on with the Gods Hand icon"), { code: "ORIGIN_NOT_ALLOWED" });
-  let opened: number | undefined;
-  const tab = await chrome.tabs.create({ url: payload.url!, openerTabId: opener });
-  opened = tab.id!;
-  agentTabs.add(opened);
-  await settleNavigation(opened, context, async () => undefined);
+  if (isBlocked(payload.url)) throw refuse("SITE_BLOCKED", payload.url);
+  let scope: "all" | "tab" | "local" = "all";
+  if (access.mode === "chosen") {
+    scope = sessions.get(await resolveSessionTab(undefined, context))?.scope ?? "local";
+    if (scope === "local" && !isLocalUrl(payload.url)) throw Object.assign(new Error("Only local pages can be opened until the user switches this tab on with the Gods Hand icon"), { code: "ORIGIN_NOT_ALLOWED" });
+  }
+  const opened = (await openAgentTab(payload.url!, sessions.selectedTabId)).id!;
+  await settleNavigation(opened, context, async () => undefined, true);
+  const landed = (await chrome.tabs.get(opened)).url;
+  if (isBlocked(landed)) throw refuse("SITE_BLOCKED", landed);
   await sessions.enable(opened, scope);
   await sessions.select(opened);
   // The request stays tied to the tab it started from, so the new tab gets its own budget.
   const next = new RequestContext(context.deadline.deadlineAt, context.traceId);
-  try { return { ...await computer.run(opened, { action: "screenshot" }, next), action: "open_tab", note: "This is now the selected tab" }; }
+  try { return { ...await computer.run(opened, { action: "screenshot" }, next), action: payload.action, note: why ?? "This is now the selected tab" }; }
   finally { next.close(); }
 }
 
 async function closeTab(payload: Phase5Payloads["computer"], context: RequestContext): Promise<Record<string, unknown>> {
   const tabId = await resolveSessionTab(payload.tabId, context);
-  if (!agentTabs.has(tabId)) throw Object.assign(new Error("Only tabs opened with open_tab can be closed; the user opened this one"), { code: "NOT_ALLOWED" });
-  const opener = (await chrome.tabs.get(tabId)).openerTabId;
+  if (!await isAgentTab(tabId)) throw Object.assign(new Error("Only tabs opened with open_tab can be closed; the user opened this one"), { code: "NOT_ALLOWED" });
+  const before = await cameFrom(tabId);
   await chrome.tabs.remove(tabId);
-  agentTabs.delete(tabId);
-  if (opener !== undefined && sessions.get(opener)) await sessions.select(opener);
+  if (before !== undefined && sessions.get(before)) {
+    await sessions.select(before);
+    if (access.mode === "all") await chrome.tabs.update(before, { active: true }).catch(() => undefined);
+  }
   return { status: "ok", action: "close_tab", selectedTabId: sessions.selectedTabId };
 }
 
@@ -1298,17 +1356,24 @@ async function writePage(payload: Phase5Payloads["write_page"], context: Request
 }
 
 async function runComputer(payload: Phase5Payloads["computer"], context: RequestContext): Promise<Record<string, unknown>> {
-  // With no tab open yet, navigating to a local page opens one.
-  if (payload.action === "navigate" && payload.tabId === undefined && !sessions.get() && isLocalUrl(payload.url) && await autoLocalhost()) {
+  // With no web page open yet, navigating opens one.
+  if (payload.action === "navigate" && payload.tabId === undefined && !sessions.get() && access.mode === "all" && !covered((await viewedTab())?.url)) return openTab(payload, context);
+  if (access.mode === "chosen" && payload.action === "navigate" && payload.tabId === undefined && !sessions.get() && isLocalUrl(payload.url) && await autoLocalhost()) {
     const tab = await chrome.tabs.create({ url: payload.url! });
-    await settleNavigation(tab.id!, context, async () => undefined);
+    await settleNavigation(tab.id!, context, async () => undefined, true);
     await sessions.enable(tab.id!, "local");
     await sessions.select(tab.id!);
     return computer.run(tab.id!, { action: "screenshot" }, context);
   }
   if (payload.action === "open_tab") return openTab(payload, context);
   if (payload.action === "close_tab") return closeTab(payload, context);
-  const tabId = payload.action === "screenshot" ? await debugTarget(payload.tabId, context) : await resolveSessionTab(payload.tabId, context);
+  const tabId = payload.action === "screenshot" || access.mode === "all" ? await debugTarget(payload.tabId, context) : await resolveSessionTab(payload.tabId, context);
+  if (payload.action === "navigate" && access.mode === "all" && !await isAgentTab(tabId)) {
+    // The page the user has open may hold unfinished work, so another site gets its own tab.
+    const { url } = await chrome.tabs.get(tabId);
+    const target = new URL(payload.url ?? "", url);
+    if (siteOf(target.href) !== siteOf(url)) return openTab({ ...payload, url: target.href }, context, "Opened in a new tab, so the user's own page stays. This is now the selected tab");
+  }
   return computer.run(tabId, payload, context);
 }
 
@@ -1352,8 +1417,8 @@ async function otherTabInView(request: BridgeRequest, usedTabId: number | undefi
   if (usedTabId === undefined || !["debug_read", "read_page", "page_inspect", "computer", "write_page", "play_tune", "page_reload"].includes(request.method)) return undefined;
   if (request.method === "computer" && request.payload.screenshot === false) return undefined;
   const [viewed] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (viewed?.id === undefined || viewed.id === usedTabId || !sessions.get(viewed.id)) return undefined;
-  return { tabId: viewed.id, title: (viewed.title ?? "").slice(0, 80), note: "Another switched-on tab. Work continues on the first one; pass this tabId only if the request is about this tab" };
+  if (viewed?.id === undefined || viewed.id === usedTabId || !(sessions.get(viewed.id) || covered(viewed.url))) return undefined;
+  return { tabId: viewed.id, title: (viewed.title ?? "").slice(0, 80), note: "Another tab. Work continues on the first one; pass this tabId only if the request is about this tab" };
 }
 
 let activityWrite: Promise<void> = Promise.resolve();
@@ -1376,6 +1441,8 @@ async function handleBridgeRequest(request: BridgeRequest, context: RequestConte
   if (!["hello", "ping", "computer_access", "action_status", "input_sequence_status", "input_sequence_cancel"].includes(request.method)) {
     const tabId = (request.payload as { tabId?: number }).tabId;
     await stage(context, "session.prepare", () => prepareTarget(tabId));
+  } else if (!["hello", "ping"].includes(request.method)) {
+    await loadAccess();
   }
   switch (request.method) {
     case "debug_read": return debugRead(request.payload, context);
@@ -1391,6 +1458,7 @@ async function handleBridgeRequest(request: BridgeRequest, context: RequestConte
     case "action_status": return context.run("action.status", () => actionJournal.status(request.payload.actionId, request.payload.tabId));
     case "target_select":
       await context.run("session.select", () => sessions.select(request.payload.tabId));
+      if (access.mode === "all") await chrome.tabs.update(request.payload.tabId, { active: true }).catch(() => undefined);
       return sessionStatus(request.payload.tabId, context);
     case "input_sequence_start": {
       const tabId = await resolveSessionTab(request.payload.tabId, context);
@@ -1470,7 +1538,7 @@ function handleBridgeMessage(messageText: string, source: WebSocket): void {
   void handleBridgeRequest(message, context)
     .then(async (payload) => {
       recordActivity(message, context.tabId, false);
-      const elsewhere = await otherTabInView(message, context.tabId).catch(() => undefined);
+      const elsewhere = await otherTabInView(message, typeof payload.tabId === "number" ? payload.tabId : context.tabId).catch(() => undefined);
       sendBridge(createSuccessResponse(message, elsewhere ? { ...payload, userIsLookingAt: elsewhere } : payload, context.observability()), source);
     })
     .catch((error: unknown) => {
@@ -1530,11 +1598,13 @@ async function connectToBroker(): Promise<void> {
 
 /** Everything the popup shows, from the same check that decides whether a request is allowed. */
 async function overview(tabId: number | undefined): Promise<Record<string, unknown>> {
+  await loadAccess();
   const tab = tabId === undefined ? undefined : await chrome.tabs.get(tabId).catch(() => undefined);
   const { tabs, selectedTabId } = await sessions.list();
   return {
     connected: authenticated,
-    current: tab ? { tabId, title: tab.title, url: tab.url, webPage: /^https?:/.test(tab.url ?? ""), access: await tabAccess(tab), automatic: isLocalUrl(tab.url) && sessions.get(tabId)?.scope !== "tab" } : null,
+    mode: access.mode, on: access.on, blocked: access.blocked,
+    current: tab ? { tabId, title: tab.title, url: tab.url, webPage: /^https?:/.test(tab.url ?? ""), access: await tabAccess(tab), site: siteName(tab.url), blocked: isBlocked(tab.url), automatic: isLocalUrl(tab.url) && sessions.get(tabId)?.scope !== "tab" } : null,
     selectedTabId,
     tabs: tabs.map(({ tabId: id, title, url }) => ({ tabId: id, title, url })),
   };
@@ -1551,7 +1621,8 @@ chrome.runtime.onConnect.addListener((port) => {
   const sender = port.sender;
   const tabId = sender?.tab?.id;
   const frameId = sender?.frameId;
-  if (tabId === undefined || frameId === undefined) {
+  // A blocked site stays unread when another page embeds it.
+  if (tabId === undefined || frameId === undefined || isBlocked(sender?.url)) {
     port.disconnect();
     return;
   }
@@ -1624,8 +1695,11 @@ chrome.runtime.onConnect.addListener((port) => {
 });
 
 chrome.runtime.onInstalled.addListener(({ reason }) => {
-  if (reason === "install") void chrome.tabs.create({ url: chrome.runtime.getURL("guide/index.html") }).catch(() => undefined);
+  if (reason === "install") void chrome.tabs.create({ url: chrome.runtime.getURL("welcome.html") }).catch(() => undefined);
 });
+
+// Nothing else wakes this worker when Chrome opens, and an editor may already be waiting.
+chrome.runtime.onStartup.addListener(() => { void connectToBroker(); });
 
 chrome.action.onClicked.addListener((tab) => {
   // Compatibility with an older manifest: enabling twice is no longer a toggle.
@@ -1639,6 +1713,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   documentVersions.delete(tabId);
   navigatingTabs.delete(tabId);
   lastDetaches.delete(tabId);
+  void forgetAgentTab(tabId).catch(() => undefined);
 });
 
 chrome.tabs.onUpdated.addListener((tabId, change) => {
@@ -1669,7 +1744,7 @@ function documentReplaced(tabId: number): void {
 
 chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
   if (!isRecord(message) || message.type !== "session-control") return;
-  if (sender.id !== chrome.runtime.id || !["session.html", "options.html"].some((page) => sender.url?.split(/[?#]/)[0] === chrome.runtime.getURL(page))) {
+  if (sender.id !== chrome.runtime.id || !["session.html", "options.html", "welcome.html"].some((page) => sender.url?.split(/[?#]/)[0] === chrome.runtime.getURL(page))) {
     respond({ ok: false, error: "Only the Gods Hand popup and settings can do this" });
     return;
   }
@@ -1693,7 +1768,12 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && "autoLocalhost" in changes) void refreshAllIcons().catch(() => undefined);
+  if (area !== "local" || !["autoLocalhost", "access", "on", "blockedSites"].some((key) => key in changes)) return;
+  void loadAccess().then(() => {
+    // Off means now: stop what is running instead of letting it finish.
+    if (access.mode === "all" && !access.on) cancelConnectedInput("SWITCHED_OFF");
+    return sessions.recheck();
+  }).then(() => refreshAllIcons()).catch(() => undefined);
 });
 
 chrome.runtime.onMessage.addListener((message: unknown) => {
@@ -1713,6 +1793,7 @@ chrome.commands.onCommand.addListener((command, tab) => {
   if (command !== "toggle-tab" || tab?.id === undefined) return;
   const tabId = tab.id;
   void (async () => {
+    if ((await loadAccess()).mode === "all") { await chrome.storage.local.set({ on: !access.on }); return; }
     if (await tabAccess(tab) === "off") { await enableSession(tabId); await sessions.select(tabId); }
     else await sessions.disable(tabId);
   })().catch(() => undefined);

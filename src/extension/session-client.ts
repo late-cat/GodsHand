@@ -2,7 +2,10 @@ import type { TabAccess } from "./icon.js";
 
 export interface Overview {
   connected: boolean;
-  current: { tabId: number; title?: string; url?: string; webPage: boolean; access: TabAccess; automatic: boolean } | null;
+  mode: "all" | "chosen";
+  on: boolean;
+  blocked: string[];
+  current: { tabId: number; title?: string; url?: string; webPage: boolean; access: TabAccess; automatic: boolean; site: string; blocked: boolean } | null;
   selectedTabId: number | null;
   tabs: Array<{ tabId: number; title: string; url: string | null }>;
 }

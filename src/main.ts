@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { openChrome } from "./browser.js";
 import { createMcpServer, VERSION } from "./mcp.js";
 import { localExtensionOrigins, parseAllowedOrigins } from "./security.js";
 import { npxCommand, refreshSkills, setup } from "./setup.js";
@@ -48,6 +49,7 @@ const bridge = new SharedBridge({
   port: readPort(process.env.GODS_HAND_BRIDGE_PORT),
   allowedOrigins: trustedOrigins(),
   extensionWaitMs: EXTENSION_WAIT_MS,
+  openBrowser: openChrome,
   peerSecret: readPeerSecret(),
   version: VERSION,
   logger: {

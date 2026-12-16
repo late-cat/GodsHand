@@ -11,6 +11,7 @@
       .card { display: flex; align-items: center; gap: 12px; width: 100%; margin-top: 14px; padding: 14px; text-align: left; border: 1px solid var(--line); border-radius: 8px; background: var(--soft); }
       .card:disabled { cursor: default; } .card:disabled .switch { opacity: .4; } .card span { flex: 1; min-width: 0; }
       .card b, .tab b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } small { color: var(--muted); font-size: 12px; }
+      .site { display: flex; align-items: center; gap: 12px; margin-top: 10px; padding: 0 2px; color: var(--muted); } .site span { flex: 1; min-width: 0; overflow-wrap: anywhere; } .site .btn { flex: none; padding: 5px 10px; }
       h2 { margin: 16px 0 2px; font-size: 12px; font-weight: 600; color: var(--muted); }
       .tab { display: flex; align-items: center; } .tab + .tab { border-top: 1px solid var(--line); }
       .tab > button:first-child { flex: 1; min-width: 0; padding: 8px 0; border: 0; background: none; text-align: left; } .tab b { font-weight: 500; } .tab b:hover { text-decoration: underline; }
@@ -29,6 +30,7 @@
     <button class="card" id="toggle" role="switch" aria-checked="false" disabled>
       <span><b id="title">This tab</b><small id="detail"></small></span><i class="switch" aria-hidden="true"></i>
     </button>
+    <div class="site" id="site" hidden><span id="siteText"></span><button class="btn" id="siteAction"></button></div>
     <p id="message" role="alert"></p>
     <section id="connect" hidden><p><b>No editor is connected.</b> Connect VS Code, Cursor, Antigravity, Claude Code or another editor once, then open it.</p><button class="btn" id="how">Connect an editor</button></section>
     <section id="others" hidden><h2>Also switched on</h2><div id="tabs"></div></section>

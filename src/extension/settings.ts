@@ -1,6 +1,10 @@
 /** Every setting and its default, shared by the worker that enforces them and the page that shows them. */
 export const DEFAULT_SETTINGS = {
   bridgeUrl: "ws://127.0.0.1:8765/bridge",
+  /** "all": one switch for every website. "chosen": tab by tab. */
+  access: "all" as "all" | "chosen",
+  on: false,
+  blockedSites: [] as string[],
   autoLocalhost: true,
   controlEnabled: true,
   screenshotsEnabled: true,
