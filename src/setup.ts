@@ -4,6 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { homedir, platform } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
+import { copyExtension, extensionFolder, type ExtensionCopy } from "./extension-folder.js";
 
 export interface ServerCommand { command: string; args: string[]; env?: Record<string, string> }
 interface Editor {
@@ -94,7 +95,7 @@ export function addToConfig(file: string, key: Editor["key"], server: ServerComm
   return "added";
 }
 
-export async function setup(only: string | undefined, server: ServerCommand, skillDirectory: string): Promise<void> {
+export async function setup(only: string | undefined, server: ServerCommand, skillDirectory: string, extensionSource: string): Promise<void> {
   const known = [...editors().map(({ id }) => id), "claude-code"];
   if (only && !known.includes(only)) throw new Error(`Unknown editor "${only}". Choose one of: ${known.join(", ")}`);
   const skill = readFileSync(join(skillDirectory, "gh", "SKILL.md"), "utf8");
@@ -121,7 +122,19 @@ export async function setup(only: string | undefined, server: ServerCommand, ski
       configured += 1;
     }
   }
-  console.log(configured === 0
-    ? `No supported editor found. Add this MCP server by hand: ${JSON.stringify({ "gods-hand": server })}`
-    : "\nNext:\n  1. Quit your editor completely and open it again.\n  2. In Chrome, click the Gods Hand icon and turn it on, if you have not yet. It stays on.\n  3. Ask your editor: Use Gods Hand to open Hacker News and tell me the top three stories");
+  const folder = extensionFolder();
+  let extension: ExtensionCopy | undefined;
+  try { extension = copyExtension(extensionSource, folder); }
+  catch (error) { console.log(`✗ Chrome extension: could not write ${folder} (${(error as Error).message})`); }
+  if (extension === "not ours") console.log(`✗ Chrome extension: ${folder} is already used for something else. Rename it and run setup again`);
+  else if (extension) console.log(`✓ Chrome extension: ${extension === "installed" ? "ready to load" : extension === "updated" ? "updated" : "up to date"}`);
+  if (configured === 0) console.log(`No supported editor found. Add this MCP server by hand: ${JSON.stringify({ "gods-hand": server })}`);
+  console.log(`
+Next:
+  1. If Gods Hand is not in Chrome yet, add it once:
+     open chrome://extensions, switch on Developer mode (top right), click "Load unpacked" and choose
+     ${folder}
+  2. Turn it on, on the page that opens. It stays on, and updates itself.
+  3. Quit your editor completely and open it again.
+  4. Ask your editor: Use Gods Hand to open Hacker News and tell me the top three stories`);
 }

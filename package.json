@@ -1,7 +1,8 @@
 {
   "name": "godshand",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Lets any MCP code editor see, debug and control the live tabs in your own Chrome",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "bin": {
     "godshand": "dist/main.js"
@@ -23,12 +24,13 @@
     "start": "node dist/main.js",
     "test": "vitest run",
     "test:e2e": "node scripts/e2e.mjs",
+    "test:update": "node scripts/e2e-update.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.0",
-    "ws": "8.22.0",
-    "zod": "4.6.5"
+    "ws": "8.23.3",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/chrome": "0.3.4",

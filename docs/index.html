@@ -28,10 +28,11 @@
 <h2 id="install">Install</h2>
 <p>You need Chrome and <a href="https://nodejs.org">Node.js 20 or newer</a>. There is no account to create.</p>
 <ol>
-  <li><strong>Add the extension</strong> from the Chrome Web Store, and <strong>turn it on</strong> on the page that opens. It stays on until you turn it off.</li>
-  <li><strong>Connect your editor.</strong> Open a terminal and run:
+  <li><strong>Run the setup.</strong> Open a terminal and run:
     <pre><code>npx -y godshand setup</code></pre>
-    It finds the supported editors on your computer and connects them. Your other settings are kept.</li>
+    It connects the supported editors on your computer and puts the extension in a folder named <code>gods-hand-extension</code> in your home folder. Your other settings are kept.</li>
+  <li><strong>Add the extension.</strong> Open <code>chrome://extensions</code>, switch on <strong>Developer mode</strong> and leave it on, click <strong>Load unpacked</strong> and choose that folder.</li>
+  <li><strong>Turn it on</strong> on the page that opens. It stays on until you turn it off.</li>
   <li><strong>Quit your editor completely</strong> and open it again.</li>
   <li><strong>Ask for something</strong> in your editor's chat:
     <blockquote>Use Gods Hand to open Hacker News and tell me the top three stories</blockquote></li>
@@ -93,8 +94,7 @@
 <p>Your editor may ask before each action. That is the editor's setting, and most editors let you always allow the <code>gods-hand</code> server.</p>
 
 <h2 id="update">Updating</h2>
-<p><strong>The server updates when your editor starts.</strong> Quit the editor and open it again to get the newest version. <strong>Chrome updates the extension</strong> by itself. To do it at once, open <code>chrome://extensions</code>, switch on Developer mode and click Update.</p>
-<p>If the two are on different versions for a while, the agent tells you which one needs updating.</p>
+<p>You do not need to do anything. <strong>When your editor starts,</strong> it gets the newest version from npm. The extension's folder is updated too, and the extension restarts itself within a minute, when no work is running. To update at once, quit the editor and open it again.</p>
 
 <h2 id="problems">Fixing problems</h2>
 <h3>The ring stays amber</h3>
@@ -103,6 +103,8 @@
 <p>Click the icon. Either Gods Hand is off, or you blocked this site.</p>
 <h3>The agent says it cannot use a page</h3>
 <p>Chrome does not let any extension use its own pages, such as settings, or the Chrome Web Store.</p>
+<h3>The extension is gone from Chrome</h3>
+<p>Developer mode was probably switched off. Switch it on again at <code>chrome://extensions</code>.</p>
 <h3>The agent opens a different browser</h3>
 <p>It chose a tool of its own. Start the request with “Use Gods Hand”.</p>
 <h3>The agent says another editor is running an older version</h3>
@@ -119,7 +121,7 @@
   <li>An agent can make mistakes, and a web page can contain text meant to mislead it. Watch what it does on sites that hold money or private information.</li>
 </ul>
 
-<footer><p>If something is still wrong, ask on the Support tab of Gods Hand in the Chrome Web Store.</p><a href="privacy.html">Privacy</a></footer>
+<footer><p>If something is still wrong, <a href="https://github.com/late-cat/GodsHand/issues">report it on GitHub</a>.</p><a href="privacy.html">Privacy</a></footer>
 </main>
 </div>
 </body>

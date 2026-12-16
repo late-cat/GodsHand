@@ -31,6 +31,7 @@ import { inspectCode } from "./inspect.js";
 import { ComputerTool } from "./computer.js";
 import { showAccess, type TabAccess } from "./icon.js";
 import { DebugCapture, isAdHost } from "./debug-capture.js";
+import { reloadIfUpdated } from "./self-update.js";
 import { access, covered, denied, isBlocked, loadAccess, refuse, siteName } from "./access.js";
 import { addAgentTab, cameFrom, forgetAgentTab, isAgentTab, openAgentTab } from "./agent-tabs.js";
 import { isLocalUrl, TabSessionManager } from "./session-manager.js";
@@ -97,6 +98,7 @@ const lastDetaches = new Map<number, { reason: string; controllerInitiated: bool
 const documentVersions = new Map<number, number>();
 const navigatingTabs = new Set<number>();
 const activeRequests = new Map<RequestContext, WebSocket>();
+let lastRequestAt = 0;
 const actionJournal = new ActionJournal();
 const sessions = new TabSessionManager({
   ready: loadAccess, denied, covered,
@@ -1568,6 +1570,7 @@ function handleBridgeMessage(messageText: string, source: WebSocket): void {
   // Return a stage error before the broker's outer timer expires.
   const context = new RequestContext(Math.min(message.deadlineAt ?? Date.now() + budget, Date.now() + budget) - 100, message.traceId ?? message.id);
   activeRequests.set(context, source);
+  lastRequestAt = Date.now();
   void handleBridgeRequest(message, context)
     .then(async (payload) => {
       recordActivity(message, context.tabId, false);
@@ -1834,8 +1837,11 @@ chrome.commands.onCommand.addListener((command, tab) => {
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "gods-hand-reconnect") void connectToBroker();
+  if (alarm.name !== "gods-hand-reconnect") return;
+  void connectToBroker();
+  void reloadIfUpdated(() => activeRequests.size === 0 && Date.now() - lastRequestAt > 10_000).catch(() => undefined);
 });
+void reloadIfUpdated(() => activeRequests.size === 0).catch(() => undefined);
 
 void sessions.initialise().then(() => refreshAllIcons()).catch(() => undefined);
 void chrome.alarms.create("gods-hand-reconnect", { periodInMinutes: 0.5 });

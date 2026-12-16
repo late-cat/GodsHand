@@ -36,6 +36,11 @@ export async function addAgentTab(tabId: number, from?: number | null): Promise<
   state.ids = [...state.ids.filter((id) => id !== tabId), tabId].slice(-200);
   try {
     if (state.group !== null) await chrome.tabs.group({ tabIds: [tabId], groupId: state.group }).catch(() => { state.group = null; });
+    // After an update this worker has forgotten its group, but the tabs are still in it.
+    if (state.group === null) {
+      const [existing] = await chrome.tabGroups.query({ title: "Gods Hand", windowId: (await chrome.tabs.get(tabId)).windowId });
+      if (existing) { await chrome.tabs.group({ tabIds: [tabId], groupId: existing.id }); state.group = existing.id; }
+    }
     if (state.group === null) {
       const { windowId } = await chrome.tabs.get(tabId);
       state.group = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId } });

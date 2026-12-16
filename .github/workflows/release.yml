@@ -1,0 +1,56 @@
+# Every push is tested. A push to main that raises the version is also uploaded to npm,
+# where the owner approves it before anyone gets it. From there every editor and extension
+# updates itself. npm trusts this file by name (trusted publishing), so there is no
+# password or token to keep here.
+name: Release
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    outputs:
+      raised: ${{ steps.version.outputs.raised }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - id: version
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          before=$(git show "$BEFORE:package.json" 2>/dev/null | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version" 2>/dev/null || true)
+          published=$(npm view "godshand@$version" version 2>/dev/null || true)
+          if [ "$version" != "$before" ] && [ "$version" != "$published" ]; then echo "raised=true"; else echo "raised=false"; fi >> "$GITHUB_OUTPUT"
+  upload:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test.outputs.raised == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Uploading for approval needs npm 11.15 or newer.
+      - run: npm install --global npm@11.21.3
+      - run: npm ci
+      - run: npm run build
+      - run: npm stage publish

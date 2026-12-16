@@ -3,10 +3,11 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { extensionFolder, refreshExtension } from "./extension-folder.js";
 import { openChrome } from "./browser.js";
 import { createMcpServer, VERSION } from "./mcp.js";
 import { retireOlderServer } from "./retire.js";
-import { localExtensionOrigins, parseAllowedOrigins } from "./security.js";
+import { localExtensionOrigins, parseAllowedOrigins, unpackedExtensionOrigin } from "./security.js";
 import { npxCommand, refreshSkills, setup } from "./setup.js";
 import { readPeerSecret, SharedBridge } from "./shared-bridge.js";
 
@@ -33,7 +34,7 @@ if (process.argv[2] === "setup" || process.argv[2] === "init") {
   // An npx run lives in a cache that gets cleared, so point editors at npx itself.
   const self = fileURLToPath(import.meta.url);
   const server = fromNpx ? npxCommand() : { command: process.execPath, args: [self] };
-  await setup(process.argv[3], server, join(moduleDirectory, "../skills"));
+  await setup(process.argv[3], server, join(moduleDirectory, "../skills"), join(moduleDirectory, "extension"));
 } else {
   await startServer();
 }
@@ -42,7 +43,8 @@ function trustedOrigins(): string[] {
   const explicit = process.env.GODS_HAND_ALLOWED_ORIGINS;
   const extension = join(moduleDirectory, "extension");
   const origins = parseAllowedOrigins(explicit, extension);
-  return explicit?.trim() ? origins : [...new Set([...origins, ...localExtensionOrigins(fromNpx ? undefined : extension)])];
+  const folder = unpackedExtensionOrigin(extensionFolder());
+  return explicit?.trim() ? origins : [...new Set([...origins, ...localExtensionOrigins(fromNpx ? undefined : extension), ...(folder === undefined ? [] : [folder])])];
 }
 
 async function startServer() {
@@ -94,6 +96,7 @@ stdioTransport.onclose = () => requestShutdown("MCP transport closed");
 
 try {
   refreshSkills(join(moduleDirectory, "../skills"));
+  refreshExtension(join(moduleDirectory, "extension"));
   // The port is settled in the background; tools explain themselves if it never is.
   bridge.start();
   await mcpServer.connect(stdioTransport);

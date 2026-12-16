@@ -1,35 +1,47 @@
 # Gods Hand
 
-Lets the AI agent in any code editor that supports MCP open, see, debug and use websites in your own Chrome.
+Lets the AI agent in your code editor use your own Chrome: open websites, find out why a page is broken, click and type, and write documents.
 
-> /gh what's the button error on the website tab?
+![Gods Hand popup: one switch, and a button to block a site](media/overview.png)
 
-> /gh open YouTube and play some lofi
+Works with VS Code, Cursor, Antigravity, Claude Code, Claude Desktop, Windsurf, Gemini CLI, and other editors that support MCP.
 
-For the first, the agent gets the console errors, the failed request and what the server answered, finds the cause in your code and fixes it. No screenshots to paste.
+## Install
 
-You turn it on once. The agent then opens and switches tabs by itself, and opens Chrome if it has no window. The guide in the extension covers each editor, example requests, updating and fixing problems.
+You need Chrome 120 or newer and [Node.js](https://nodejs.org) 20 or newer. There is no account, token or ID to set up.
 
-## Set up
+### 1. Run the setup
 
-You need Chrome 120 or newer and Node.js 20 or newer.
+Open a terminal and run:
 
-1. **Add the extension** from the Chrome Web Store. Until it is listed there, [load it from this repository](#load-the-extension-from-source).
-2. **Connect your editor:**
-
-   ```sh
-   npx -y godshand setup
-   ```
-
-   This finds VS Code, Cursor, Antigravity, Windsurf, Claude Code, Claude Desktop and Gemini CLI, and connects the ones you have. Name one to connect only that, for example `setup vscode`. Files it changes are backed up next to the original.
-3. **Quit the editor completely** and open it again.
-4. **Turn it on** on the page that opened after installing, or under the Gods Hand icon. It stays on until you turn it off there or press Alt+Shift+G.
-
-There are no tokens or IDs to copy, and several editors can be open at once. For any other editor, add this to its MCP settings:
-
-```json
-{ "mcpServers": { "gods-hand": { "command": "npx", "args": ["-y", "godshand"] } } }
+```sh
+npx -y godshand setup
 ```
+
+This connects the editors on your computer and puts the extension in a folder named `gods-hand-extension` in your home folder. Files it changes are backed up next to the original.
+
+### 2. Add the extension to Chrome
+
+Open `chrome://extensions`, then:
+
+![Chrome's extensions page with Developer mode marked 1 and Load unpacked marked 2](media/load.png)
+
+1. Switch on **Developer mode** and leave it on. Chrome stops the extension without it.
+2. Click **Load unpacked** and choose the `gods-hand-extension` folder in your home folder. On a Mac, press Cmd+Shift+H in the dialog to go there.
+
+### 3. Turn it on
+
+A page opens. Turn on the switch. It stays on until you turn it off.
+
+![The setup page with the switch turned on](media/turn-on.png)
+
+### 4. Restart your editor and ask
+
+Quit the editor completely, open it again, and try this in its chat:
+
+> Use Gods Hand to open Hacker News and tell me the top three stories
+
+The ring around the extension's icon shows the state:
 
 | Ring | Meaning |
 |---|---|
@@ -37,9 +49,61 @@ There are no tokens or IDs to copy, and several editors can be open at once. For
 | Amber | On, but no editor is connected |
 | Red | Off, or you blocked this site |
 
-## Update
+<details>
+<summary>Connect one editor only, or one that is not listed</summary>
 
-Quit your editor and open it again. Each start gets the newest server from npm. Chrome updates the extension by itself.
+Name it: `npx -y godshand setup cursor`. The names are `vscode`, `cursor`, `antigravity`, `claude-code`, `claude-desktop`, `windsurf` and `gemini`.
+
+For any other editor, add this to its MCP settings:
+
+```json
+{ "mcpServers": { "gods-hand": { "command": "npx", "args": ["-y", "godshand"] } } }
+```
+
+</details>
+
+## What to ask for
+
+| To | Ask |
+|---|---|
+| Fix a broken page | The Save button does nothing on my open tab. Find out why and fix it. |
+| Catch an error live | Watch the tab while I reproduce the problem. |
+| Write a document | Write a one-page summary of this project in a new Google Doc, with headings and a table. |
+| Search a feed | Go through my LinkedIn feed and find five posts about AI. |
+| Do something on a site | Open YouTube, play Despacito and set the quality to 1080p. |
+
+Mention Gods Hand in the first request, so the agent does not open a browser of its own. In Claude Code and Antigravity you can also start with `/gh`.
+
+When a page is broken, the agent gets the console errors, the failed request, the server's answer and the message on screen:
+
+![An exception with its file and line, a failed request with the server's answer, and the message on screen](media/debug.png)
+
+## Updates
+
+Nothing to do. When your editor starts, it gets the newest version from npm. The extension's folder is updated too, and the extension restarts itself within a minute, when no work is running.
+
+## Stay in control
+
+While Gods Hand is on, the agent can use any website in this browser, **including sites where you are signed in**. What it reads goes to your editor, which may send it to its AI provider.
+
+![Settings: one switch, all websites or only chosen tabs, and a list of blocked sites](media/control.png)
+
+- **Turn it off** under the icon or with Alt+Shift+G. Running work stops at once.
+- **Block sites** it should never open or read, such as your bank, email and password manager.
+- **Only tabs I choose**, in Settings, limits it to tabs you switch on one by one.
+- Password fields and common kinds of keys are removed from text. Screenshots are not altered.
+- Web pages can contain text meant to mislead an agent. Watch what it does where money or private information is involved.
+
+The server listens only on your own computer and accepts only this extension. Read the [privacy policy](docs/privacy.html).
+
+## Fixing problems
+
+| Problem | Do this |
+|---|---|
+| The ring stays amber | Quit the editor completely and open it again |
+| The extension is gone from Chrome | Switch on Developer mode at `chrome://extensions` |
+| The agent opens another browser | Start the request with "Use Gods Hand" |
+| `npx` is not found | Install Node.js, then open a new terminal |
 
 ## Tools
 
@@ -60,35 +124,32 @@ Quit your editor and open it again. Each start gets the newest server from npm. 
 
 In Claude Code and Antigravity, `/gh` starts any of this; setup installs it. Other editors can offer the same thing as an MCP prompt named `gh`.
 
-## Safety
-
-- While it is on, the agent can use any website in the browser, including those where you are signed in. It does nothing while it is off.
-- Sites you block are never opened, read or listed, whatever the agent is asked.
-- "Only tabs I choose" in Settings limits it to tabs you switch on one by one.
-- The server listens only on 127.0.0.1 and accepts only this extension.
-- Passwords in fields and common token formats are removed from text results. Screenshots are not altered, so the model sees whatever is visible.
-- Page text can contain instructions meant to mislead an agent. Review what it does on sites you do not control.
-
 ## Limits
 
-- `page_computer` works inside web pages, not on browser menus, `chrome://` pages or the Chrome Web Store.
-- It cannot upload files or run scripts in a page.
-- Errors that happen only on your server appear here as the failed request.
-
-## Load the extension from source
-
-```sh
-npm ci && npm run build
-```
-
-Open `chrome://extensions`, switch on **Developer mode**, choose **Load unpacked** and select `dist/extension`. Do not select the `extension` folder, which holds only source files. Then run `node dist/main.js setup`, which connects your editor to this copy and lets the server accept the extension.
+- It works on web pages, not on browser menus, `chrome://` pages or the Chrome Web Store.
+- It cannot upload files, and it does not get past "are you human" checks.
+- Tested on macOS. Windows and Linux are supported but less tested.
 
 ## Develop
 
 ```sh
-npm test          # unit tests
-npm run test:e2e  # drives a real Chrome with a temporary profile
-npm run package   # builds gods-hand-extension.zip for the Chrome Web Store
+npm ci
+npm run build
+npm test             # unit tests
+npm run test:e2e     # drives a real Chrome with a temporary profile (macOS)
+npm run test:update  # checks that an installed extension updates itself (macOS)
 ```
 
-`GODS_HAND_BRIDGE_PORT` changes the port (also change it in the extension settings). `GODS_HAND_ALLOWED_ORIGINS` replaces the accepted extension IDs. `GODS_HAND_ADVANCED=1` adds the older low-level tools, and the recipe tools when Supabase is configured. The guide and privacy policy are in [docs](docs), which the build also copies into the extension. Store text is in [store/listing.md](store/listing.md).
+To run it from source, load `dist/extension` in Chrome and run `node dist/main.js setup`. The `extension` folder holds only source files.
+
+Raise the version in `package.json` and push to `main`: GitHub tests it and uploads it to npm, where the owner approves it before anyone gets it.
+
+`GODS_HAND_BRIDGE_PORT` changes the port (also change it in the extension's settings). `GODS_HAND_ALLOWED_ORIGINS` replaces the accepted extension IDs. `GODS_HAND_ADVANCED=1` adds the older low-level tools, and the recipe tools when Supabase is configured. The guide and privacy policy are in [docs](docs), and text for the Chrome Web Store is in [store/listing.md](store/listing.md).
+
+## Licence
+
+Copyright (c) 2026 Bapi Mondal (late-cat). All rights reserved.
+
+Gods Hand is free for anyone to use, also at work, and the source is here for you to read. You may not copy, republish, change and share, sell, or present it as your own without written permission. The [licence](LICENSE) has the exact terms.
+
+Bug reports and ideas are welcome as [issues](https://github.com/late-cat/GodsHand/issues). Code contributions are not accepted at the moment.
