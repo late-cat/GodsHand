@@ -72,7 +72,7 @@ const EDITORS = `<!doctype html><meta charset=utf-8><title>Editors</title><div r
 const PLAYER = `<!doctype html><meta charset=utf-8><title>Player</title><style>body{margin:0;height:3000px}header{position:fixed;top:0;left:0;right:0;height:50px;background:#ddd;z-index:9}#stage{position:relative;height:560px;background:#222}#gear{position:absolute;right:20px;bottom:10px}.panel{position:absolute;right:20px;bottom:50px;width:260px;background:#fff}[role^=menuitem]{display:table;width:100%;height:40px}[role^=menuitem] div{display:table-cell}</style>
 <header>Bar <ul role=menu aria-label="Site"><li role=menuitem>Home</li></ul></header><div id=stage><button id=gear aria-label=Settings aria-haspopup=true>S</button></div><script>
 window.quality="Auto";const close=()=>document.querySelector(".panel")?.remove();const show=(label,items)=>{close();setTimeout(()=>{const p=document.createElement("div");p.className="panel";p.setAttribute("role","menu");p.setAttribute("aria-label",label);for(const [html,run,checked] of items){const i=document.createElement("div");i.setAttribute("role",checked===undefined?"menuitem":"menuitemradio");if(checked!==undefined)i.setAttribute("aria-checked",checked);i.tabIndex=0;i.innerHTML=html;i.onclick=run;p.append(i)}stage.append(p)},450)};
-gear.onclick=()=>document.querySelector(".panel")?close():show("Settings",[["<div>Ambient mode</div>",close],["<div>Playback speed</div><div>Normal</div>",close],["<div>Quality</div><div>"+quality+"</div>",()=>show("Quality",["1080p","720p","480p","Auto"].map(q=>["<div>"+q+"</div>",()=>{quality=q;close()},q===quality]))]])</script>`;
+gear.onclick=()=>document.querySelector(".panel")?close():show("Settings",[["<div>Ambient mode</div>",close],["<div>Playback speed</div><div>Normal</div>",close],["<div>Quality</div><div>"+quality+"</div>",()=>show("Quality",["1080p Premium","1080p HD","720p","480p","Auto"].map(q=>["<div>"+q+"</div>",()=>{quality=q;close()},q===quality]))]])</script>`;
 // Like a video site: a menu at the side scrolls on its own, and the feed loads more as it is read.
 const FEED = `<!doctype html><meta charset=utf-8><title>Feed</title><style>body{margin:0}#side{position:fixed;top:0;left:0;width:260px;bottom:0;overflow:auto;background:#eee}#side div{height:60px}main{margin-left:270px}article{height:160px;border:1px solid}</style><nav id=side></nav><main id=list></main><iframe src="/never" width=10 height=10></iframe><script>let q=0;setInterval(()=>fetch("/slow?"+(q++)),400);
 for(let i=0;i<40;i++)side.insertAdjacentHTML("beforeend","<div><a href=#>Menu "+i+"</a></div>");let n=0;const more=()=>{for(let i=0;i<10&&n<40;i++)list.insertAdjacentHTML("beforeend","<article><h3>Post "+(++n)+"</h3><p>"+(n===17||n===26?"Visiting an old lighthouse on the coast, part ":"Some ordinary words about the day, part ")+n+"</p><button>Like</button></article>")};more();let busy=false;
@@ -742,10 +742,13 @@ try {
     const first = await go("left_click", { target: "Settings" });
     assert.deepEqual(first.now.menuOpened, { title: "Settings", options: ["Ambient mode", "Playback speed Normal", "Quality Auto"] }, JSON.stringify(first.now));
     const second = await go("left_click", { target: "Quality" });
-    assert.deepEqual(second.now.menuOpened, { title: "Quality", options: ["1080p", "720p", "480p", "Auto (selected)"] }, JSON.stringify(second.now));
+    assert.deepEqual(second.now.menuOpened, { title: "Quality", options: ["1080p Premium", "1080p HD", "720p", "480p", "Auto (selected)"] }, JSON.stringify(second.now));
     assert.equal((await go("left_click", { target: "720p" })).now.menuOpened, undefined);
     const again = await agent.call("page_steps", { steps: [{ action: "left_click", target: "Settings" }, { action: "left_click", target: "Quality" }] });
-    assert.deepEqual(again.now.menuOpened.options, ["1080p", "720p (selected)", "480p", "Auto"], JSON.stringify(again));
+    assert.deepEqual(again.now.menuOpened.options, ["1080p Premium", "1080p HD", "720p (selected)", "480p", "Auto"], JSON.stringify(again));
+    await go("left_click", { target: "1080p" });
+    const plain = await agent.call("page_steps", { steps: [{ action: "left_click", target: "Settings" }, { action: "left_click", target: "Quality" }] });
+    assert.ok(plain.now.menuOpened.options.includes("1080p HD (selected)"), JSON.stringify(plain));
     const gear = (await agent.call("page_read")).controls.split("\n").find((line) => line.includes('"Settings"') && line.includes("button")).split(" ")[0];
     await go("left_click", { ref: gear }); await sleep(600);
     assert.equal((await go("left_click", { ref: gear })).now.menuOpened?.title, "Settings", "a ref survives its own menu opening");

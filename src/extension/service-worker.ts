@@ -1039,6 +1039,12 @@ async function resolveTarget(tabId: number, request: Phase5Payloads["computer"],
   candidates.sort(order);
   const [best, next] = candidates;
   if (!best) throw Object.assign(new Error(`Nothing named "${request.target}" is on the page for ${request.action}. ${await similarNames(tabId, wanted, kind, context)}`), { code: "TARGET_NOT_FOUND", inputMayHaveBeenDispatched: false });
+  // "1080p" in a menu means "1080p HD" and not "1080p Premium": the plainest choice that fits.
+  const tied = candidates.filter((candidate) => order(best, candidate) === 0);
+  if (tied.length > 1 && tied.every(({ node }) => /^(menuitem|option)/.test(node.role))) {
+    const [plain, second] = [...tied].sort((a, b) => a.node.name.length - b.node.name.length);
+    if (plain!.node.name.length < second!.node.name.length) return { agent: await currentAgent(tabId, plain!.frameId, context), node: plain!.node };
+  }
   if (next && order(best, next) === 0) {
     const same = candidates.filter((candidate) => order(best, candidate) === 0).slice(0, 4);
     const { width = 1_200, height = 800 } = await chrome.tabs.get(tabId);
