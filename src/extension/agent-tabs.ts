@@ -51,15 +51,16 @@ export async function addAgentTab(tabId: number, from?: number | null): Promise<
 }
 
 /** Opens next to the agent's other tabs, else in the window last used, else in a new window. */
-export async function openAgentTab(url: string, from?: number | null): Promise<chrome.tabs.Tab> {
+export async function openAgentTab(url: string, from?: number | null): Promise<chrome.tabs.Tab & { newWindow?: true }> {
   await load();
   const group = state.group === null ? undefined : await chrome.tabGroups.get(state.group).catch(() => undefined);
   const windowId = group?.windowId ?? (await chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => undefined))?.id;
   let tab = windowId === undefined ? undefined : await chrome.tabs.create({ url, windowId, active: false }).catch(() => undefined);
   // Creating a tab in front also raises the window over other apps; choosing it afterwards does not.
   if (tab?.id !== undefined) await chrome.tabs.update(tab.id, { active: true }).catch(() => undefined);
+  const alone = tab === undefined;
   tab ??= (await chrome.windows.create({ url, focused: false }))?.tabs?.[0];
   if (tab?.id === undefined) throw Object.assign(new Error("Chrome could not open a new tab"), { code: "TAB_NOT_OPENED", inputMayHaveBeenDispatched: false });
   await addAgentTab(tab.id, from);
-  return tab;
+  return alone ? { ...tab, newWindow: true } : tab;
 }

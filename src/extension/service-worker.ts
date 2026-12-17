@@ -33,6 +33,8 @@ import { ComputerTool } from "./computer.js";
 import { showAccess, type TabAccess } from "./icon.js";
 import { DebugCapture, isAdHost } from "./debug-capture.js";
 import { reloadIfUpdated } from "./self-update.js";
+import { listenToRecorders, readMoments, startLearning, stopLearning, syncRecorders } from "./recorder-host.js";
+import { tellStory } from "../observation/rewind.js";
 import { access, covered, denied, isBlocked, loadAccess, refuse, siteName } from "./access.js";
 import { addAgentTab, cameFrom, forgetAgentTab, isAgentTab, openAgentTab } from "./agent-tabs.js";
 import { isLocalUrl, TabSessionManager } from "./session-manager.js";
@@ -156,6 +158,12 @@ const computer = new ComputerTool({
     const { agent, node } = await resolveTarget(tabId, request, "select", context);
     await scheduleAgentRequest(agent, "act_logical", { actionId: crypto.randomUUID(), ref: node.ref, kind: "select", value: request.text }, context);
     return node.name;
+  },
+  ghost: async (tabId, at, words, click) => {
+    // Only where the page is already connected: showing a cursor must never slow the work down.
+    const agent = findAgent(tabId, 0);
+    if (!agent || navigatingTabs.has(tabId) || ("x" in at && !(await readSettings()).ghostCursor)) return;
+    try { await scheduleAgentRequest(agent, "ghost", { ...at, words, click }); } catch { /* It is only for show. */ }
   },
   waitFor: (tabId, request, context) => waitFor(tabId, request, context),
   openedTabs: (tabId, since) => adoptOpenedTabs(tabId, since),
@@ -1208,8 +1216,19 @@ async function inspectPage(payload: Phase5Payloads["page_inspect"], context: Req
   const tabId = await debugTarget(payload.tabId, context);
   await getDebuggerController().attach(tabId, inputOptions(context));
   await debugCapture.start(tabId);
-  const { agent, node } = await resolveTarget(tabId, { action: "left_click", target: payload.target, ref: payload.ref, within: payload.within }, "click", context);
-  const { mark, worksAlone, ...facts } = await scheduleAgentRequest(agent, "element_inspect", { ref: node.ref }, context) as { mark: string; worksAlone: boolean };
+  let agent: AgentConnection;
+  let found: Record<string, unknown>;
+  let name: string;
+  if (payload.pick) {
+    agent = await currentAgent(tabId, 0, context);
+    found = await scheduleAgentRequest(agent, "pick", {}, context);
+    name = String(found.name ?? "");
+  } else {
+    const target = await resolveTarget(tabId, { action: "left_click", target: payload.target, ref: payload.ref, within: payload.within }, "click", context);
+    agent = target.agent; name = target.node.name;
+    found = await scheduleAgentRequest(agent, "element_inspect", { ref: target.node.ref }, context);
+  }
+  const { mark, worksAlone, name: _name, ...facts } = found as { mark: string; worksAlone: boolean; name?: string };
   const query = (method: string, params?: Record<string, unknown>): Promise<unknown> => getDebuggerController().query(tabId, method, params, inputOptions(context));
   let code: Record<string, unknown>;
   try {
@@ -1221,7 +1240,7 @@ async function inspectPage(payload: Phase5Payloads["page_inspect"], context: Req
   } finally {
     if (!debugCapture.isHunting(tabId)) await query("Debugger.disable").catch(() => undefined);
   }
-  return { tabId, name: node.name, ...facts, code, untrustedContent: true };
+  return { tabId, name, ...facts, code, untrustedContent: true };
 }
 
 /** Structure and table cells: their words are in the text already, and they crowd out the buttons. */
@@ -1257,6 +1276,53 @@ async function fetchPage(payload: Phase5Payloads["fetch_page"], context: Request
   const { url, find, tail } = payload;
   const answer = await scheduleAgentRequest(await currentAgent(tabId, 0, context), "page_fetch", { url, find, tail }, context);
   return { status: "ok", tabId, ...answer, untrustedContent: true };
+}
+
+/** What happened on the page before anyone asked. */
+async function rewindPage(payload: Phase5Payloads["rewind"], context: RequestContext): Promise<Record<string, unknown>> {
+  const tabId = await debugTarget(payload.tabId, context);
+  const seconds = payload.seconds ?? 30;
+  const moments = await readMoments(tabId);
+  const tab = await chrome.tabs.get(tabId);
+  const page = { tabId, title: (tab.title ?? "").slice(0, 200), url: redactUrl(tab.url ?? "") };
+  if (!moments) return { ...page, status: "recording_started", note: "This page was not being recorded, so the past is not known. It is from now on: do what goes wrong, or ask the user to, then call this again. Localhost pages are recorded by themselves once reloaded" };
+  return { ...page, status: "ok", seconds, ...tellStory(moments, seconds, Date.now()), untrustedContent: true };
+}
+
+async function learnTask(payload: Phase5Payloads["learn"], context: RequestContext): Promise<Record<string, unknown>> {
+  const tabId = await debugTarget(payload.tabId, context);
+  if (payload.action === "start") { await startLearning(tabId); return { tabId, status: "watching" }; }
+  const learned = await stopLearning(tabId);
+  if (!learned) throw Object.assign(new Error("Nothing was being shown on this tab. Start first, let the user do the task, then save"), { code: "NOT_WATCHING" });
+  return { tabId, status: "ok", ...learned };
+}
+
+/** One quick look for a watch that runs for minutes or hours. It needs no debugger, so no bar appears. */
+async function peekPage(payload: Phase5Payloads["peek"], context: RequestContext): Promise<Record<string, unknown>> {
+  const tabId = await resolveSessionTab(payload.tabId, context);
+  if (payload.reload) {
+    if (!await isAgentTab(tabId)) throw Object.assign(new Error("Only a tab opened with open_tab can be reloaded while watching, so nothing the user typed is lost"), { code: "NOT_ALLOWED" });
+    await chrome.tabs.reload(tabId);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await arrived(tabId, 8_000);
+  }
+  const tab = await chrome.tabs.get(tabId);
+  return {
+    tabId, title: (tab.title ?? "").slice(0, 100),
+    ...(payload.url === undefined ? {} : { there: (tab.url ?? "").includes(payload.url) }),
+    ...(payload.text === undefined ? {} : { shown: await textShown(tabId, payload.text, true, context) ?? null }),
+  };
+}
+
+/** Makes the network slow or cuts it, to see how the user's own page copes. */
+async function setNetwork(payload: Phase5Payloads["network"], context: RequestContext): Promise<Record<string, unknown>> {
+  const tabId = await debugTarget(payload.tabId, context);
+  if (!isLocalUrl((await chrome.tabs.get(tabId)).url)) throw Object.assign(new Error("Only pages on this computer can be tested like this"), { code: "LOCAL_ONLY" });
+  await getDebuggerController().attach(tabId, inputOptions(context));
+  await debugCapture.start(tabId);
+  const { speed } = payload;
+  await getDebuggerController().query(tabId, "Network.emulateNetworkConditions", { offline: speed === "offline", latency: speed === "slow" ? 1_200 : 0, downloadThroughput: speed === "slow" ? 60_000 : -1, uploadThroughput: speed === "slow" ? 40_000 : -1 }, inputOptions(context));
+  return { tabId, status: "ok", speed };
 }
 
 /** Waits for words or an address. The page may load another document meanwhile, so it asks again each time. */
@@ -1345,7 +1411,8 @@ async function openTab(payload: Phase5Payloads["computer"], context: RequestCont
     scope = sessions.get(await resolveSessionTab(undefined, context))?.scope ?? "local";
     if (scope === "local" && !isLocalUrl(payload.url)) throw Object.assign(new Error("Only local pages can be opened until the user switches this tab on with the Gods Hand icon"), { code: "ORIGIN_NOT_ALLOWED" });
   }
-  const opened = (await openAgentTab(payload.url!, sessions.selectedTabId)).id!;
+  const { id, newWindow } = await openAgentTab(payload.url!, sessions.selectedTabId);
+  const opened = id!;
   await settleNavigation(opened, context, async () => undefined, true);
   const landed = (await arrived(opened, 15_000))?.url;
   if (isBlocked(landed)) throw refuse("SITE_BLOCKED", landed);
@@ -1360,7 +1427,7 @@ async function openTab(payload: Phase5Payloads["computer"], context: RequestCont
   try {
     const seen = await computer.run(opened, { action: "screenshot" }, next);
     const { signIn } = await currentAgent(opened, 0, next).then((agent) => scheduleAgentRequest(agent, "page_problems", {}, next)).catch(() => ({} as Record<string, unknown>));
-    return { ...seen, action: payload.action, note: why ?? "This is now the selected tab", ...(signIn ? { signIn } : {}) };
+    return { ...seen, action: payload.action, note: why ?? "This is now the selected tab", ...(newWindow ? { newWindow } : {}), ...(signIn ? { signIn } : {}) };
   } finally { next.close(); }
 }
 
@@ -1521,7 +1588,7 @@ async function reloadPage(requestedTabId: number | undefined, context: RequestCo
 const PASSIVE_ACTIONS = new Set(["screenshot", "zoom", "wait", "cursor_position"]);
 function changesPage(request: BridgeRequest): boolean {
   if (request.method === "computer") return !PASSIVE_ACTIONS.has(request.payload.action);
-  return ["page_reload", "fetch_page", "write_page", "play_tune", "act", "scroll", "semantic_drag", "input_sequence_start", "input_key_press", "media_control"].includes(request.method);
+  return ["page_reload", "fetch_page", "network", "write_page", "play_tune", "act", "scroll", "semantic_drag", "input_sequence_start", "input_key_press", "media_control"].includes(request.method);
 }
 
 /** Plain words for the activity list. Typed text is left out because it can be private. */
@@ -1529,6 +1596,8 @@ function describeRequest(request: BridgeRequest): string | undefined {
   switch (request.method) {
     case "debug_read": return request.payload.waitMs ? "Watched for errors" : "Checked for errors";
     case "read_page": return "Read the page";
+    case "rewind": return "Looked at what just happened";
+    case "learn": return request.payload.action === "start" ? "Watched you do a task" : "Stopped watching";
     case "fetch_page": return `Read ${redactUrl(request.payload.url).slice(0, 80)}`;
     case "page_inspect": return `Inspected ${request.payload.target ?? "an element"}`;
     case "page_reload": return "Reloaded the page";
@@ -1585,6 +1654,10 @@ async function handleBridgeRequest(request: BridgeRequest, context: RequestConte
     case "write_page": return writePage(request.payload, context);
     case "read_page": return readPage(request.payload, context);
     case "fetch_page": return fetchPage(request.payload, context);
+    case "rewind": return rewindPage(request.payload, context);
+    case "learn": return learnTask(request.payload, context);
+    case "peek": return peekPage(request.payload, context);
+    case "network": return setNetwork(request.payload, context);
     case "page_reload": return reloadPage(request.payload.tabId, context);
     case "tabs_list": return listTabs(context);
     case "action_status": return context.run("action.status", () => actionJournal.status(request.payload.actionId, request.payload.tabId));
@@ -1674,7 +1747,8 @@ function handleBridgeMessage(messageText: string, source: WebSocket): void {
   // Return a stage error before the broker's outer timer expires.
   const context = new RequestContext(Math.min(message.deadlineAt ?? Date.now() + budget, Date.now() + budget) - 100, message.traceId ?? message.id);
   activeRequests.set(context, source);
-  lastRequestAt = Date.now();
+  // A watch looks every few seconds for hours, and must not hold back an update.
+  if (message.method !== "peek") lastRequestAt = Date.now();
   void handleBridgeRequest(message, context)
     .then(async (payload) => {
       recordActivity(message, context.tabId, false);
@@ -1707,7 +1781,7 @@ async function connectToBroker(): Promise<void> {
         clientType: "extension",
         clientId: chrome.runtime.id,
         version: chrome.runtime.getManifest().version,
-        capabilities: ["phase1.ping", "phase2.observe", "phase3.act", "phase4.frames", "phase4.shadow-dom", "control.deadlines", "control.tabs", "control.input-sequence", "debug.read", "page.write", "page.play", "page.within", "page.find", "page.fetch", "page.wait", "debug.caught"],
+        capabilities: ["phase1.ping", "phase2.observe", "phase3.act", "phase4.frames", "phase4.shadow-dom", "control.deadlines", "control.tabs", "control.input-sequence", "debug.read", "page.write", "page.play", "page.within", "page.find", "page.fetch", "page.wait", "debug.caught", "page.rewind", "page.learn", "page.peek", "page.network", "page.pick"],
       });
       handshakeRequestId = hello.id;
       sendBridge(hello, candidate);
@@ -1910,6 +1984,7 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local") void syncRecorders().catch(() => undefined);
   if (area !== "local" || !["autoLocalhost", "access", "on", "blockedSites"].some((key) => key in changes)) return;
   void loadAccess().then(() => {
     // Off means now: stop what is running instead of letting it finish.
@@ -1948,6 +2023,8 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 void reloadIfUpdated(() => activeRequests.size === 0).catch(() => undefined);
 
+listenToRecorders((tabId) => sessions.get(tabId) !== undefined);
+void syncRecorders().catch(() => undefined);
 void sessions.initialise().then(() => refreshAllIcons()).catch(() => undefined);
 void chrome.alarms.create("gods-hand-reconnect", { periodInMinutes: 0.5 });
 void connectToBroker();

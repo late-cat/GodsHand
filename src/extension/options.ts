@@ -3,7 +3,7 @@ import { siteName } from "./access.js";
 import { ask, host, type Overview } from "./session-client.js";
 
 const element = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
-const switches = ["on", "autoLocalhost", "controlEnabled", "screenshotsEnabled", "volumeEnabled", "keyboardEnabled"] as const;
+const switches = ["on", "autoLocalhost", "controlEnabled", "screenshotsEnabled", "ghostCursor", "rewindEnabled", "volumeEnabled", "keyboardEnabled"] as const;
 const command = { command: "npx", args: ["-y", "godshand"] };
 const json = (key: string, extra = {}): string => JSON.stringify({ [key]: { "gods-hand": { ...extra, ...command } } }, null, 2);
 

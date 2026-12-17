@@ -85,6 +85,12 @@ const CONSOLE = `<!doctype html><meta charset=utf-8><title>Console</title><h1>De
 <button id=run>Deploy</button><p id=state>Idle</p><iframe src="/logframe" width=600 height=200></iframe>
 <script>run.onclick=()=>{state.textContent="Building";setTimeout(()=>{state.textContent="Deploy complete"},1500);setTimeout(()=>{history.pushState({},"","/console/done")},2500)}</script>`;
 const LOG = `${Array.from({ length: 6_000 }, (_, i) => `2026-01-01 line ${i + 1} ${i === 2_500 ? "FATAL disk is full" : "ok"}`).join("\n")}\n`;
+// A shop with an account page: something to show once and repeat.
+const CLAIM = `<!doctype html><meta charset=utf-8><title>Claims</title><h1>Claims</h1><div><h3>Travel</h3><button onclick="kind.textContent='travel'">Choose</button></div><div><h3>Meals</h3><button onclick="kind.textContent='meals'">Choose</button></div><p id=kind></p>
+<label>Amount <input id=amount></label> <label>Trip <select id=trip><option>Pune<option>Delhi</select></label> <label>Password <input id=pw type=password></label> <a href="/claim-2" onclick="localStorage.claim=[kind.textContent,amount.value,trip.value].join()">Next page</a>`;
+const CLAIM2 = `<!doctype html><meta charset=utf-8><title>Check</title><h1>Check</h1><button id=ok onclick="localStorage.done=localStorage.claim;this.textContent='Saved'">Finish claim</button>`;
+const FRAGILE = `<!doctype html><meta charset=utf-8><title>Fragile</title><h1>Fragile</h1><label>Email <input id=email></label> <button id=add>Add person</button> <button id=load>Load list</button> <button onclick="localStorage.wiped=1">Delete everything</button><p id=out></p>
+<script>add.onclick=()=>{if(email.value.length>1000)throw new Error("name column too small");out.textContent="added"};load.onclick=async()=>{const r=await fetch("/slow?list").catch(()=>null);out.textContent=r.status}</script>`;
 const SIGN_IN = { "/signin-form": `<title>Acme</title><h1>Welcome back</h1><input type=email placeholder=Email><input type=password>`, "/signin-first": `<title>Sign in to Acme</title><h1>Sign in</h1><input type=email name=user><button>Next</button>`,
   "/signin-scan": `<title>Chat Web</title><div>Scan to log in</div><canvas width=200 height=200 style="background:#ccc"></canvas>` };
 const NOT_SIGN_IN = { "/home": `<title>Acme shop</title><a href=#>Log in</a><h1>Summer sale</h1><input type=email placeholder="Newsletter"><button>Join</button><img width=200 height=200>`, "/password": `<title>Settings</title><h1>Change password</h1><input type=password><input type=password autocomplete=new-password>` };
@@ -111,6 +117,9 @@ const site = createServer((request, response) => {
   if (request.url === "/player") { response.writeHead(200, { "content-type": "text/html" }); response.end(PLAYER); return; }
   const html = (body) => { response.writeHead(200, { "content-type": "text/html" }); response.end(body); };
   if (request.url.startsWith("/console")) { html(CONSOLE); return; }
+  if (request.url === "/claim") { html(CLAIM); return; }
+  if (request.url === "/claim-2") { html(CLAIM2); return; }
+  if (request.url === "/fragile") { html(FRAGILE); return; }
   if (request.url === "/logframe") { html(`<!doctype html><pre>${LOG}</pre>`); return; }
   if (request.url === "/app.log") { response.writeHead(200, { "content-type": "text/plain" }); response.end(LOG); return; }
   if (SIGN_IN[request.url] ?? NOT_SIGN_IN[request.url]) { html(`<!doctype html>${SIGN_IN[request.url] ?? NOT_SIGN_IN[request.url]}`); return; }
@@ -146,7 +155,7 @@ const site = createServer((request, response) => {
 
 function mcp(name, folder = "server") {
   const child = spawn(process.execPath, [join(work, `${folder}/main.js`)], {
-    cwd: work, env: { PATH: process.env.PATH, HOME: work, GODS_HAND_BRIDGE_PORT: String(PORT), GODS_HAND_OPEN_CHROME: "0", ...(name === "one" ? { GODS_HAND_ADVANCED: "1" } : {}) }, stdio: ["pipe", "pipe", "pipe"],
+    cwd: work, env: { PATH: process.env.PATH, HOME: work, GODS_HAND_BRIDGE_PORT: String(PORT), GODS_HAND_OPEN_CHROME: "0", GODS_HAND_NOTIFY: "0", ...(name === "one" ? { GODS_HAND_ADVANCED: "1" } : {}) }, stdio: ["pipe", "pipe", "pipe"],
   });
   children.push(child);
   if (process.env.VERBOSE) child.stderr.on("data", (data) => console.error(`[${name}] ${String(data).trim()}`));
@@ -978,6 +987,121 @@ try {
     if (process.env.EXAM) console.log(JSON.stringify(report.page.silentProblems, null, 1), JSON.stringify(save.code));
     assert.deepEqual(missed, [], `missed: ${missed}\n${silent}\n${errors.slice(0, 1500)}`);
     await go("close_tab", { tabId: shop });
+  });
+  const run = async (tabId, code) => inPopup(`chrome.scripting.executeScript({ target: { tabId: ${tabId} }, func: () => { ${code} } }).then(([{ result }]) => result)`);
+  await check("rewind: tells what just broke on localhost, without doing it again", async () => {
+    const shop = (await go("open_tab", { url: `${origin}/`, screenshot: false })).tabId;
+    await go("fill", { target: "Name", text: "private words" });
+    await go("left_click", { target: "Save order" }); await sleep(900);
+    const past = await agent.call("page_rewind", { tabId: shop, seconds: 20 });
+    const story = JSON.stringify(past);
+    assert.equal(past.status, "ok", story.slice(0, 400));
+    assert.match(past.problem, /FAILED POST .api.save.* 500 .*orders.total column/, story.slice(0, 1200));
+    assert.ok(past.before.some((line) => /Clicked "Save order"/.test(line)), story);
+    assert.ok(/reading 'id'/.test(story) && /The page showed: Could not save your order/.test(story), story);
+    for (const secret of ["private words", "supersecretvalue", "sk-abcdefghijklmnop", "hunter2"]) assert.ok(!story.includes(secret), `leaked ${secret}`);
+    // The story goes on over a page change.
+    await go("navigate", { url: `${origin}/other`, screenshot: false }); await sleep(300);
+    assert.match(JSON.stringify(await agent.call("page_rewind", {})), /Save order.*Opened .*other/);
+    await go("close_tab");
+    const elsewhere = (await go("open_tab", { url: on("news.test"), screenshot: false })).tabId;
+    assert.equal((await agent.call("page_rewind", { tabId: elsewhere })).status, "recording_started");
+    await go("left_click", { target: "Count" });
+    assert.match(JSON.stringify(await agent.call("page_rewind", { tabId: elsewhere })), /Clicked \\"Count/);
+    await go("close_tab");
+    await set({ rewindEnabled: false });
+    const off = (await go("open_tab", { url: `${origin}/`, screenshot: false })).tabId; await sleep(300);
+    assert.equal((await agent.call("page_rewind", { tabId: off })).status, "recording_started");
+    await go("close_tab"); await set({ rewindEnabled: true });
+  });
+  await check("learns a task by watching once, and repeats it with another value", async () => {
+    const tab = (await go("open_tab", { url: on("news.test", "/claim"), screenshot: false })).tabId;
+    assert.equal((await agent.call("page_learn", { action: "start" })).status, "watching");
+    const shown = await agent.call("page_steps", { steps: [{ action: "left_click", target: "Choose", within: "Meals" }, { action: "fill", target: "Amount", text: "120" }, { action: "select", target: "Trip", text: "Delhi" }] });
+    assert.equal(shown.status, "ok", JSON.stringify(shown).slice(0, 300));
+    await run(tab, `const s = document.querySelector("#trip"); s.value = "Delhi"`);
+    await go("left_click", { target: "Next page" }); await sleep(600);
+    await go("left_click", { target: "Finish claim" }); await sleep(300);
+    const saved = await agent.call("page_learn", { action: "save", name: "Meal claim" });
+    assert.equal(saved.status, "saved", JSON.stringify(saved));
+    assert.deepEqual(saved.steps.filter((step) => !/Trip/.test(step)), ['Click "Choose" near "Meals"', 'Fill "Amount": 120', 'Click "Next page"', 'Click "Finish claim"'], JSON.stringify(saved));
+    await run(tab, "localStorage.clear()"); await go("close_tab");
+    const again = await agent.call("page_learn", { action: "run", name: "meal  claim", values: { Amount: "250" } });
+    assert.equal(again.status, "ok", JSON.stringify({ ...again, picture: undefined }).slice(0, 600));
+    assert.match(await run(again.tabId, "return localStorage.done"), /^meals,250,/);
+    assert.equal((await agent.call("page_learn", { action: "run", name: "Meal claim", values: { Colour: "red" } })).errorCode, "INVALID_INPUT");
+    assert.equal((await agent.call("page_learn", { action: "list" })).tasks.length, 1);
+    await go("close_tab");
+  });
+  await check("never keeps a password while learning, and stops for the user to type it", async () => {
+    await go("open_tab", { url: on("news.test", "/claim"), screenshot: false });
+    await agent.call("page_learn", { action: "start" });
+    await go("fill", { target: "Password", text: "topsecret99" });
+    await go("left_click", { target: "Choose", within: "Travel" }); await sleep(200);
+    await agent.call("page_learn", { action: "save", name: "login" });
+    const kept = await readFile(join(work, ".config/gods-hand/tasks.json"), "utf8");
+    assert.ok(/"secret": true/.test(kept) && !kept.includes("topsecret99"), kept);
+    await go("close_tab");
+    const stopped = await agent.call("page_learn", { action: "run", name: "login" });
+    assert.equal(stopped.status, "needs_user", JSON.stringify(stopped).slice(0, 400));
+    assert.equal(stopped.left.length, 1);
+    assert.equal((await agent.call("page_learn", { action: "forget", name: "login" })).status, "ok");
+    await agent.call("page_computer", { action: "close_tab", tabId: stopped.tabId });
+  });
+  await check("the user points at something on the page, and the click does not reach the page", async () => {
+    const tab = (await go("open_tab", { url: `${origin}/fragile` })).tabId;
+    const listing = (await agent.call("page_read")).controls.split("\n").find((line) => line.includes("Add person"));
+    const [x, y] = /@(\d+),(\d+)/.exec(listing).slice(1).map(Number);
+    const picking = agent.call("page_inspect", { pick: true }); await sleep(700);
+    await agent.call("page_computer", { action: "left_click", coordinate: [x, y], screenshot: false });
+    const picked = await picking;
+    assert.equal(picked.name, "Add person", JSON.stringify(picked).slice(0, 400));
+    assert.match(picked.element, /button#add/);
+    assert.equal(await run(tab, `return document.querySelector("#out").textContent`), "");
+  });
+  await check("shows its cursor to the user, but not in its own pictures", async () => {
+    const tab = (await tabs()).find(({ active }) => active).id;
+    const ghost = () => run(tab, `const g = [...document.documentElement.children].at(-1); return g.getAttribute("aria-hidden") === "true" ? g.style.visibility + g.style.opacity : "none"`);
+    await go("left_click", { target: "Add person", screenshot: false });
+    assert.equal(await ghost(), "visible1");
+    assert.equal(await run(tab, `return document.querySelector("#out").textContent`), "added");
+    const size = (await go("screenshot")).picture.length;
+    await set({ ghostCursor: false }); await go("navigate", { url: `${origin}/fragile`, screenshot: false });
+    await go("left_click", { target: "Add person", screenshot: false });
+    assert.equal(await ghost(), "none");
+    const plain = (await go("screenshot")).picture.length;
+    assert.ok(Math.abs(size - plain) < 150, `the cursor is in the picture: ${size} against ${plain} bytes`);
+    await set({ ghostCursor: true });
+  });
+  await check("tries to break a local page, and says how it broke", async () => {
+    const started = Date.now();
+    let report = await agent.call("page_break", {});
+    const problems = [...report.problems ?? []];
+    while (report.next) { report = await agent.call("page_break", { from: Number(/from: (\d+)/.exec(report.next)[1]) }); problems.push(...report.problems ?? []); }
+    console.log(`      ${report.of} attempts in ${Date.now() - started}ms`);
+    const long = problems.find(({ problem }) => /name column too small/.test(problem));
+    assert.ok(long?.steps.some((step) => /5000 letters/.test(step)), JSON.stringify(report).slice(0, 1500));
+    assert.ok(problems.some(({ problem, steps }) => /reading 'status'/.test(problem) && steps.includes("Go offline")), JSON.stringify(problems).slice(0, 1500));
+    assert.deepEqual(report.notPressed, ["Delete everything"]);
+    const tab = (await tabs()).find(({ active }) => active).id;
+    assert.equal(await run(tab, "return localStorage.wiped ?? null"), null);
+    assert.equal(await run(tab, `return fetch("/other").then(() => "online", () => "offline")`), "online");
+    await go("close_tab");
+    await go("open_tab", { url: on("news.test", "/fragile"), screenshot: false });
+    assert.equal((await agent.call("page_break", {})).errorCode, "LOCAL_ONLY");
+    await go("close_tab");
+  });
+  await check("watches a tab in the background until something happens", async () => {
+    const tab = (await go("open_tab", { url: on("news.test", "/console"), screenshot: false })).tabId;
+    assert.equal((await agent.call("page_watch", { text: "Idle" })).status, "already");
+    const begun = await agent.call("page_watch", { text: "Deploy complete", message: "Deployed" });
+    assert.equal(begun.status, "watching", JSON.stringify(begun));
+    await run(tab, `document.querySelector("#run").click()`);
+    let state; for (let i = 0; i < 20 && state !== "happened"; i += 1) { await sleep(500); state = (await agent.call("page_watch", { action: "list" })).watches.find(({ watchId }) => watchId === begun.watchId).state; }
+    assert.equal(state, "happened");
+    await agent.call("page_watch", { text: "Never" });
+    assert.equal((await agent.call("page_watch", { action: "stop" })).stopped, 1);
+    await go("close_tab", { tabId: tab });
   });
   await check("main switch: turning it off stops at once, and it stays as the user left it", async () => {
     const waiting = agent.call("page_computer", { action: "play", tabId: mail, notes: Array.from({ length: 20 }, (_, i) => ({ at: i * 400, key: "a" })) });

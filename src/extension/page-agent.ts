@@ -1,4 +1,4 @@
-import { isEditableElement, SemanticCollector, SemanticResolutionError } from "../observation/semantic.js";
+import { describeControl, isEditableElement, SemanticCollector, SemanticResolutionError } from "../observation/semantic.js";
 import { OperationDeadline } from "../deadline.js";
 import { findPianoKeys, pressedKeys } from "../observation/piano.js";
 import { editorText, insertContent, lostFormatting, offerEditor, prepareEditor, readText, searchText } from "../observation/write.js";
@@ -7,6 +7,8 @@ import { PopupWatch } from "../observation/popups.js";
 import { auditPage } from "../observation/audit.js";
 import { asksToSignIn, readPageProblems } from "../observation/problems.js";
 import { fetchHere } from "../observation/fetch.js";
+import { hideGhost, showGhost } from "../observation/ghost.js";
+import { letUserPick } from "../observation/pick.js";
 import type {
   ActionRequest,
   ActionResult,
@@ -559,6 +561,17 @@ class PageAgentRuntime {
           const { code, message } = error as Error & { code?: unknown };
           throw new AgentInputError(typeof code === "string" ? code : "FETCH_FAILED", message.slice(0, 250));
         }
+      }
+      case "ghost": {
+        const { x, y, words, click, hidden } = isRecord(request.payload) ? request.payload : {};
+        if (typeof hidden === "boolean") hideGhost(hidden);
+        else if (typeof x === "number" && typeof y === "number") showGhost(x, y, safeString(words, 80) ?? "", click === true);
+        return {};
+      }
+      case "pick": {
+        const picked = await letUserPick(45_000);
+        if (!picked) throw new AgentInputError("NOTHING_PICKED", "The user did not click anything on the page. Ask them to try again, or to describe it");
+        return { ...inspectElement(picked), name: describeControl(picked).name.slice(0, 100) };
       }
       case "has_text": {
         const wanted = isRecord(request.payload) ? String(request.payload.text ?? "").replace(/\s+/g, " ").trim().toLowerCase() : "";

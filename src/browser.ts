@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { platform } from "node:os";
+import { frontApp, returnTo } from "./front.js";
 
 const run = (command: string, args: string[]): Promise<string | undefined> =>
   new Promise((resolve) => execFile(command, args, { timeout: 5_000, windowsHide: true }, (error, stdout) => resolve(error ? undefined : String(stdout))));
@@ -21,7 +22,12 @@ export async function openChrome(): Promise<boolean> {
   // Opening it again brings back a window, and changes nothing if it has one already.
   if (Date.now() - lastOpened < 60_000 || (os !== "darwin" && await chromeIsRunning())) return false;
   lastOpened = Date.now();
-  if (os === "darwin") return await run("open", MAC_OPEN) !== undefined;
+  if (os === "darwin") {
+    const user = await frontApp();
+    const opened = await run("open", MAC_OPEN) !== undefined;
+    void returnTo(user);
+    return opened;
+  }
   if (os === "win32") return await run("cmd", ["/c", "start", "", "chrome"]) !== undefined;
   return new Promise((resolve) => {
     const child = spawn("google-chrome", [], { detached: true, stdio: "ignore" });

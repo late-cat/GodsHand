@@ -44,14 +44,15 @@ const SOCKET_CLOSE_GRACE_MS = 100;
 const MAX_EXPIRED_REQUESTS_PER_CONNECTION = 256;
 const EXPIRED_REQUEST_RETENTION_MS = 60_000;
 const HEARTBEAT_STALE_AFTER_MS = 60_000;
-const NEWER_METHODS: Partial<Record<BridgeMethod, string>> = { write_page: "page.write", play_tune: "page.play", fetch_page: "page.fetch" };
+const NEWER_METHODS: Partial<Record<BridgeMethod, string>> = { write_page: "page.write", play_tune: "page.play", fetch_page: "page.fetch", rewind: "page.rewind", learn: "page.learn", peek: "page.peek", network: "page.network" };
 
 /** What the extension must support for this request. Versions before 0.3.5 drop the connection when they meet something unknown. */
 export function neededCapabilities(method: BridgeMethod, payload: unknown): string[] {
-  const asked = payload as { within?: unknown; include?: unknown; find?: unknown; tail?: unknown; action?: unknown; text?: unknown; url?: unknown; gone?: unknown; duration?: unknown };
+  const asked = payload as { within?: unknown; include?: unknown; find?: unknown; tail?: unknown; action?: unknown; text?: unknown; url?: unknown; gone?: unknown; duration?: unknown; pick?: unknown };
   return [
     NEWER_METHODS[method],
     asked.within !== undefined && "page.within",
+    method === "page_inspect" && asked.pick !== undefined && "page.pick",
     method === "debug_read" && Array.isArray(asked.include) && asked.include.includes("caught") && "debug.caught",
     method === "read_page" && (asked.find !== undefined || asked.tail !== undefined) && "page.find",
     method === "computer" && (asked.gone !== undefined || (asked.action === "wait" && (asked.text !== undefined || asked.url !== undefined)) || Number(asked.duration ?? 0) > 30) && "page.wait",

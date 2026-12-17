@@ -8,6 +8,8 @@ export const DEFAULT_SETTINGS = {
   autoLocalhost: true,
   controlEnabled: true,
   screenshotsEnabled: true,
+  ghostCursor: true,
+  rewindEnabled: true,
   volumeEnabled: true,
   keyboardEnabled: false,
 };

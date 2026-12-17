@@ -75,6 +75,11 @@ Anything you would do in a browser yourself. Some examples:
 | To | Ask |
 |---|---|
 | Fix a broken page | The Save button does nothing on my open tab. Find out why and fix it. |
+| Find out what just broke | Something just went wrong on my localhost page. What happened? |
+| Change what you point at | Make this bigger. *(Then click it on the page.)* |
+| Test your own page | Try to break my localhost page and list what fails. |
+| Repeat a chore | Watch me fill in the weekly report, then do it yourself next time. |
+| Be told | Send me a notification when this deploy is done. |
 | Catch an error live | Watch the tab while I reproduce the problem. |
 | Write a document | Write a one-page summary of this project in a new Google Doc, with headings and a table. |
 | Search a feed | Go through my LinkedIn feed and find five posts about AI. |
@@ -139,7 +144,11 @@ The server listens only on your own computer and accepts only this extension. Re
 | Tool | What it does |
 |---|---|
 | `page_debug` | Errors, failed requests with responses, and problems that raise no error. `waitMs` watches live |
-| `page_inspect` | Why a control misbehaves: what covers or disables it, its handlers, and its React, Vue or Svelte component |
+| `page_rewind` | What just happened: the last clicks, requests, errors and changes, with what broke and what led to it |
+| `page_break` | Tries to break your page on localhost with odd input, double clicks and a bad network, and gives the steps to repeat each fault |
+| `page_inspect` | Why a control misbehaves: what covers or disables it, its handlers, and its React, Vue or Svelte component. With `pick` you click the thing you mean |
+| `page_learn` | Watches you do a task once, then repeats it by name |
+| `page_watch` | Watches a tab and sends you a notification when something happens |
 | `page_computer` | Screenshot, click, fill, type, keys, scroll, drag, play timed notes, open and close tabs, navigate, dialogs, wait for words or an address. Takes a visible name, a ref or a coordinate |
 | `page_steps` | Up to 60 of those actions in one call. Stops at the first failure |
 | `page_explore` | Reads a feed or long page while scrolling, finds posts on a topic and puts the first on screen |

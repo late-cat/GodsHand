@@ -124,6 +124,12 @@ function getRole(element: Element): string {
   return "generic";
 }
 
+/** The role and name an agent would use for this control. */
+export function describeControl(element: Element): { role: string; name: string } {
+  const role = getRole(element);
+  return { role, name: getAccessibleName(element, role) };
+}
+
 function textFromReferencedLabels(element: Element): string {
   const ids = normalize(element.getAttribute("aria-labelledby"));
   if (!ids) return "";

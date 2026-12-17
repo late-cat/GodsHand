@@ -25,6 +25,8 @@ export interface ComputerHost {
   /** Tabs opened by the action that just ran, now usable. */
   openedTabs(tabId: number, since: number): Promise<{ usable: number[]; ignored: string[] }>;
   /** Remembers where the link under a click leads, to tell its page from a pop-up. */
+  /** Shows the user where the agent is working. Never worth waiting or failing for. */
+  ghost(tabId: number, at: { x: number; y: number } | { hidden: boolean }, words: string, click: boolean): Promise<void>;
   waitFor(tabId: number, request: ComputerRequest, context: RequestContext): Promise<Record<string, unknown>>;
   noteLink(tabId: number, at: { x: number; y: number }, context: RequestContext): Promise<void>;
 }
@@ -157,6 +159,7 @@ export class ComputerTool {
     };
     const click = async (button: InputMouseButton, count: number): Promise<boolean> => {
       const at = point();
+      void this.host.ghost(tabId, at, this.saying(request), true);
       await this.host.noteLink(tabId, at, context).catch(() => undefined);
       await controller.clickAt(tabId, at.x, at.y, { ...options, button, count, modifiers: parseModifiers(request.text) });
       return true;
@@ -169,16 +172,18 @@ export class ComputerTool {
       case "triple_click": return click("left", 3);
       case "fill": {
         const at = point();
+        void this.host.ghost(tabId, at, this.saying(request), true);
         await controller.clickAt(tabId, at.x, at.y, { ...options, button: "left", count: 1 });
         await controller.replaceText(tabId, request.text ?? fail("INVALID_INPUT", "fill needs text"), options);
         return true;
       }
-      case "mouse_move": { const at = point(); await controller.mouseMove(tabId, at.x, at.y, options); return false; }
+      case "mouse_move": { const at = point(); void this.host.ghost(tabId, at, "", false); await controller.mouseMove(tabId, at.x, at.y, options); return false; }
       case "left_mouse_down": { const at = point(); await controller.mouseDown(tabId, at.x, at.y, "left", options); return false; }
       case "left_mouse_up": { const at = point(); await controller.mouseUp(tabId, at.x, at.y, "left", options); return true; }
       case "left_click_drag": {
         const from = request.start_coordinate ? this.toPage(tabId, request.start_coordinate) : this.pointers.get(tabId) ?? fail("INVALID_INPUT", "left_click_drag needs start_coordinate");
         if (!request.coordinate) fail("INVALID_INPUT", "left_click_drag needs coordinate");
+        void this.host.ghost(tabId, this.toPage(tabId, request.coordinate!), "Dragging", false);
         await controller.dragSmoothly(tabId, from, point(), { ...options, modifiers: parseModifiers(request.text) });
         return true;
       }
@@ -216,6 +221,13 @@ export class ComputerTool {
       }
       default: return fail("INVALID_INPUT", "Unsupported action");
     }
+  }
+
+  /** What the agent is doing, for the user watching. Typed text is left out, because it can be private. */
+  private saying(request: ComputerRequest): string {
+    const name = (request.target ?? "").slice(0, 40);
+    const verb = request.action === "fill" ? "Filling in" : request.action === "right_click" ? "Right-clicking" : request.action === "double_click" ? "Double-clicking" : "Clicking";
+    return name ? `${verb} ${name}` : verb;
   }
 
   private toPage(tabId: number, coordinate: number[]): { x: number; y: number } {
@@ -256,10 +268,12 @@ export class ComputerTool {
     const fit = Math.min(MAX_WIDTH / area.width, MAX_HEIGHT / area.height);
     const scale = region ? Math.min(fit, 4) : Math.min(fit, 1);
     const size = { width: Math.round(area.width * scale), height: Math.round(area.height * scale) };
+    await this.host.ghost(tabId, { hidden: true }, "", false);
     const shot = await controller.query(tabId, "Page.captureScreenshot", {
       format: "png", captureBeyondViewport: false,
       clip: { x: view.pageX + area.x, y: view.pageY + area.y, width: area.width, height: area.height, scale: region ? scale : 1 },
     }, options) as { data: string };
+    void this.host.ghost(tabId, { hidden: false }, "", false);
     // Chrome multiplies by the display's pixel ratio; normalise so image pixels have one known scale.
     const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(shot.data), (character) => character.charCodeAt(0))], { type: "image/png" }));
     const canvas = new OffscreenCanvas(size.width, size.height);

@@ -33,7 +33,11 @@ export const phase5Schemas = {
   }).strict(),
   page_reload: z.object({ tabId }).strict(),
   computer_access: z.object({}).strict(),
-  page_inspect: z.object({ tabId, target: z.string().min(1).max(256).optional(), within: z.string().min(1).max(200).optional(), ref: z.string().min(1).max(140).optional() }).strict(),
+  rewind: z.object({ tabId, seconds: z.number().int().min(5).max(120).optional().describe("How far back, default 30") }).strict(),
+  learn: z.object({ tabId, action: z.enum(["start", "stop"]) }).strict(),
+  peek: z.object({ tabId: z.number().int().positive().max(2_147_483_647), text: z.string().min(1).max(500).optional(), url: z.string().min(1).max(500).optional(), reload: z.boolean().optional() }).strict(),
+  network: z.object({ tabId, speed: z.enum(["normal", "slow", "offline"]) }).strict(),
+  page_inspect: z.object({ tabId, pick: z.boolean().optional().describe("true: the user clicks the element on the page, within 45 seconds"), target: z.string().min(1).max(256).optional(), within: z.string().min(1).max(200).optional(), ref: z.string().min(1).max(140).optional() }).strict(),
   computer: computerSchema,
   play_tune: z.object({
     tabId,

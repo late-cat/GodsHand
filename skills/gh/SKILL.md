@@ -64,6 +64,16 @@ On pages with many similar items, such as YouTube, shops and lists, add `within`
 
 If a result has `signIn`, ask the user to sign in on that tab, and go on when they have. If it says `TAB_CLOSED`, nothing was done: open the page again.
 
+**Something just broke:** `page_rewind` with `{"seconds": 30}` before anything else. It tells what was clicked, requested and shown, and what broke. Then find the cause in the source code. Do not ask the user to do it again.
+
+**"Make this bigger", "move this":** `page_inspect` with `{"pick": true}`, and tell the user to click what they mean. Then change it in the source file it names.
+
+**"Try to break my app":** `page_break` on their localhost page. Report each problem with its steps.
+
+**"Tell me when ...":** `page_watch` with `{"text": "Deploy complete", "message": "Your deploy is done"}`. Then end your turn; the user gets a notification.
+
+**"Learn this", "do my weekly report":** `page_learn`: `start`, let the user do it, `save` with a name. Later `run` with that name, and `values` for what is different this time.
+
 **Something is wrong on the page**
 
 1. `page_debug` with `{}`. It returns console errors, exceptions, failed requests with their responses, error text visible on screen, and `page.silentProblems`: what is wrong without any error, such as NaN shown to the user, a covered button or an order sent twice. If nothing explains the fault, call it with `{"include": ["caught"]}`, do what goes wrong, and call it again: this shows errors that the code catches and hides.

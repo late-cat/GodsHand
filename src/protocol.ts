@@ -366,7 +366,7 @@ function readSessionStatusPayload(value: unknown): SessionStatusPayload {
 }
 
 function readPayload<M extends BridgeMethod>(method: M, value: unknown): BridgePayloadByMethod[M] {
-  if (isPhase5Method(method)) return parsePhase5Payload(method, value) as BridgePayloadByMethod[M];
+  if (isPhase5Method(method)) return parsePhase5Payload(method, value) as unknown as BridgePayloadByMethod[M];
   switch (method) {
     case "hello": return readHelloPayload(value) as BridgePayloadByMethod[M];
     case "ping": return readPingPayload(value) as BridgePayloadByMethod[M];

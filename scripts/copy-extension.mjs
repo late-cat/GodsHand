@@ -28,6 +28,17 @@ await build({
 });
 
 await build({
+  entryPoints: ["src/extension/recorder.ts", "src/extension/recorder-hooks.ts"],
+  bundle: true,
+  format: "iife",
+  platform: "browser",
+  target: "chrome120",
+  outdir: "dist/extension",
+  minify: true,
+  legalComments: "none",
+});
+
+await build({
   entryPoints: ["src/extension/page-agent.ts"],
   bundle: true,
   format: "iife",
