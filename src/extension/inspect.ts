@@ -31,11 +31,14 @@ const COMPONENTS = `function () {
 interface Listener { type: string; scriptId: string; lineNumber: number; columnNumber: number }
 
 /** Click handlers on the element and its ancestors, with the component that rendered it. */
-export async function inspectCode(query: Query, point: { x: number; y: number }, scriptUrl: (id: string) => string | undefined, worksAlone: boolean): Promise<Record<string, unknown>> {
+export async function inspectCode(query: Query, mark: string, scriptUrl: (id: string) => string | undefined, worksAlone: boolean): Promise<Record<string, unknown>> {
   await query("DOM.enable");
   await query("DOM.getDocument", { depth: 0 });
-  const { backendNodeId } = await query("DOM.getNodeForLocation", { x: Math.round(point.x), y: Math.round(point.y) }) as { backendNodeId: number };
-  const { object } = await query("DOM.resolveNode", { backendNodeId, objectGroup: "gods-hand" }) as { object: { objectId: string } };
+  const { searchId, resultCount } = await query("DOM.performSearch", { query: `[data-gods-hand-target="${mark}"]` }) as { searchId: string; resultCount: number };
+  if (resultCount === 0) throw new Error("The element changed while it was being looked at. Try again");
+  const { nodeIds } = await query("DOM.getSearchResults", { searchId, fromIndex: 0, toIndex: 1 }) as { nodeIds: number[] };
+  await query("DOM.discardSearchResults", { searchId }).catch(() => undefined);
+  const { object } = await query("DOM.resolveNode", { nodeId: nodeIds[0], objectGroup: "gods-hand" }) as { object: { objectId: string } };
   try {
     const { result } = await query("Runtime.callFunctionOn", { objectId: object.objectId, functionDeclaration: COMPONENTS, returnByValue: true }) as { result: { value?: string } };
     const handlers: string[] = [];
@@ -50,7 +53,10 @@ export async function inspectCode(query: Query, point: { x: number; y: number },
       const parent = await query("Runtime.callFunctionOn", { objectId: current, functionDeclaration: "function () { return this.parentNode || this.host || (this.defaultView && this !== window ? this.defaultView : null); }", objectGroup: "gods-hand" }) as { result: { objectId?: string } };
       current = parent.result.objectId;
     }
-    return { ...JSON.parse(result.value ?? "{}") as object, handlers, ...(!worksAlone && !handlers.some((handler) => /^(click|mouse|pointer|submit|touch)/.test(handler)) ? { noHandlers: "Nothing listens for clicks here. The handler was never attached, or the page's script crashed before attaching it" } : {}) };
+    const own = handlers.filter((handler) => handler.includes("on the element at "));
+    const repeated = [...new Set(own)].map((handler) => ({ handler, count: own.filter((other) => other === handler).length })).filter(({ count }) => count > 1);
+    return { ...JSON.parse(result.value ?? "{}") as object, handlers: [...new Set(handlers)],
+      ...(repeated.length ? { attachedMoreThanOnce: repeated.map(({ handler, count }) => `${handler}: ${count} times, so it runs ${count} times for every click`) } : {}), ...(!worksAlone && !handlers.some((handler) => /^(click|mouse|pointer|submit|touch)/.test(handler)) ? { noHandlers: "Nothing listens for clicks here. The handler was never attached, or the page's script crashed before attaching it" } : {}) };
   } finally {
     await query("Runtime.releaseObjectGroup", { objectGroup: "gods-hand" }).catch(() => undefined);
   }

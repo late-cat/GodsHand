@@ -6,6 +6,12 @@ Lets the AI agent in your code editor use your own Chrome: open websites, find o
 
 Works with VS Code, Cursor, Antigravity, Claude Code, Claude Desktop, Windsurf, Gemini CLI, and other editors that support MCP.
 
+## How it works
+
+![Your request goes from the editor through the Gods Hand server to your Chrome, and what was found travels back](media/how-it-works.svg)
+
+The agent works in your own Chrome, with the tabs and sign-ins you already have, so there is no second browser to set up.
+
 ## Install
 
 You need Chrome 120 or newer and [Node.js](https://nodejs.org) 20 or newer. There is no account, token or ID to set up.
@@ -64,6 +70,8 @@ For any other editor, add this to its MCP settings:
 
 ## What to ask for
 
+Anything you would do in a browser yourself. Some examples:
+
 | To | Ask |
 |---|---|
 | Fix a broken page | The Save button does nothing on my open tab. Find out why and fix it. |
@@ -74,9 +82,30 @@ For any other editor, add this to its MCP settings:
 
 Mention Gods Hand in the first request, so the agent does not open a browser of its own. In Claude Code and Antigravity you can also start with `/gh`.
 
-When a page is broken, the agent gets the console errors, the failed request, the server's answer and the message on screen:
+## Debugging
 
-![An exception with its file and line, a failed request with the server's answer, and the message on screen](media/debug.png)
+![Findings on a broken shop page: a server error with its reason, a crash, a hidden error, an order sent twice and more](media/debug.png)
+
+The agent sees what the browser sees while you use the page:
+
+- **Errors:** crashes with file and line, failed requests with the server's answer, blocked requests, and messages on screen.
+- **Errors your code hides:** exceptions that are caught and never shown.
+- **Problems without any error:** values such as NaN shown to users, buttons covered by something invisible, orders sent twice, old answers replacing new ones, unreadable or cut-off text, messages outside the screen, freezes and memory leaks.
+- **Why a control does not work:** what covers or disables it, its handlers, and the React, Vue or Svelte component behind it.
+
+In our own test page with 20 planted faults, it finds all 20. Real projects are harder: it cannot know what your page is *meant* to do, and faults that stay inside your server show up only as a failed or wrong answer.
+
+## Demos
+
+**Drawing.** About 1,500 mouse actions each, in an online Paint program, in under two minutes. Shown sped up.
+
+| Robot | Birds |
+|---|---|
+| ![A robot in a space city being drawn step by step](media/draw-robot.gif) | ![Three birds on a branch being drawn step by step](media/draw-birds.gif) |
+
+**Music.** Gemini in Antigravity playing an online piano:
+
+![Piano keys being pressed, several at a time](media/piano.gif)
 
 ## Updates
 
@@ -109,7 +138,7 @@ The server listens only on your own computer and accepts only this extension. Re
 
 | Tool | What it does |
 |---|---|
-| `page_debug` | Console errors, exceptions, failed requests with responses, and visible error text. `waitMs` watches live |
+| `page_debug` | Errors, failed requests with responses, and problems that raise no error. `waitMs` watches live |
 | `page_inspect` | Why a control misbehaves: what covers or disables it, its handlers, and its React, Vue or Svelte component |
 | `page_computer` | Screenshot, click, fill, type, keys, scroll, drag, play timed notes, open and close tabs, navigate, dialogs. Takes a visible name, a ref or a coordinate |
 | `page_steps` | Up to 60 of those actions in one call. Stops at the first failure |

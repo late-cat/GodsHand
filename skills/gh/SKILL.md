@@ -60,7 +60,7 @@ On pages with many similar items, such as YouTube, shops and lists, add `within`
 
 **Something is wrong on the page**
 
-1. `page_debug` with `{}`. It returns console errors, exceptions, failed requests with their responses, and error text visible on screen.
+1. `page_debug` with `{}`. It returns console errors, exceptions, failed requests with their responses, error text visible on screen, and `page.silentProblems`: what is wrong without any error, such as NaN shown to the user, a covered button or an order sent twice. If nothing explains the fault, call it with `{"include": ["caught"]}`, do what goes wrong, and call it again: this shows errors that the code catches and hides.
 2. If a particular control is involved, `page_inspect` with `{"target": "its visible name"}`. It reports what blocks it, its handlers and the component that renders it.
 3. If nothing was recorded, reproduce it: click the control, then call `page_debug` with the earlier `cursor` as `since`. Do not do this if the click would pay, or send something to other people. If only the user can reproduce it, call `page_debug` with `since` and `waitMs: 45000` and ask them to do it now.
 4. Find the cause in this project's source, starting from the file in the stack, the component name, or the failing endpoint. An error shown on the page is often the result of an earlier failure, so follow it back to the first one.

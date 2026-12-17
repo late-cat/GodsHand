@@ -1,0 +1,7 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Corner Shop</title>
+<style>body{font:16px system-ui;margin:0;padding:24px;color:#222}header{display:flex;gap:16px;align-items:center}main{display:grid;grid-template-columns:2fr 1fr;gap:24px;margin-top:20px}.card{border:1px solid #ccc;border-radius:8px;padding:16px}button{padding:8px 14px}.hint{color:#e9e9e9;background:#fff}.price{width:70px;overflow:hidden;white-space:nowrap}#promo{position:absolute;left:24px;top:500px;width:260px;height:60px;opacity:0;z-index:5}#wide{width:1900px;height:4px;background:#eee}#toast{position:fixed;left:-900px;bottom:20px;background:#b00;color:#fff;padding:10px}</style>
+<header><img src="/logo.png" width="40" height="40"><h1>Corner Shop</h1><input id="search" placeholder="Search"><span id="result"></span></header>
+<main><section class="card"><h2>Products</h2><ul id="list"></ul><p class="hint">Free delivery over ₹500</p><p>Total: <b id="total"></b></p><p class="price" id="longprice">₹1,24,999.00 only</p></section>
+<aside class="card"><h2>Checkout</h2><input id="email" value=""><br><br><button id="save">Save order</button> <button id="pay">Pay now</button> <button id="coupon">Apply coupon</button><p id="status"></p></aside></main>
+<div style="position:absolute;top:510px;left:40px"><button id="newsletter">Subscribe</button></div><div id="promo"></div><div id="wide"></div><div id="toast"></div>
+<script src="/app.js"></script></html>

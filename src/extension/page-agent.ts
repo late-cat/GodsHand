@@ -4,6 +4,7 @@ import { findPianoKeys, pressedKeys } from "../observation/piano.js";
 import { editorText, insertContent, lostFormatting, offerEditor, prepareEditor, readText } from "../observation/write.js";
 import { inspectElement, readPerformance, readStorage } from "../observation/inspect.js";
 import { PopupWatch } from "../observation/popups.js";
+import { auditPage } from "../observation/audit.js";
 import { readPageProblems } from "../observation/problems.js";
 import type {
   ActionRequest,
@@ -515,6 +516,8 @@ class PageAgentRuntime {
         if (!ref) throw new AgentInputError("INVALID_ACTION", "ref is required");
         return inspectElement(this.collector.resolve(ref).element);
       }
+      case "audit":
+        return { silent: await auditPage() };
       case "page_text":
         return asRecord(await readText());
       case "nearby": {

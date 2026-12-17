@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+<title id="t">How Gods Hand works</title>
+<desc id="d">You ask in your editor. The agent sends a request to the Gods Hand server on your computer, which passes it to the extension in your Chrome. The extension acts on the page, and what it found travels back to the agent.</desc>
+<style>
+  :root { --ink:#202224; --soft:#5c6063; --paper:#f6f6f2; --card:#fff; --line:#cfcfc8; --go:#2d5a4c; --back:#a8691a; }
+  @media (prefers-color-scheme: dark) { :root { --ink:#e6e6e2; --soft:#a3a6a4; --paper:#1b1c1c; --card:#262828; --line:#444746; --go:#8fc4b0; --back:#dfae6d; } }
+  .paper{fill:var(--paper)} .card{fill:var(--card);stroke:var(--line);stroke-width:1.5} .h{font-size:18px;font-weight:650;fill:var(--ink)} .s{font-size:14px;fill:var(--soft)} .m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13.5px;fill:var(--ink)}
+  .wire{stroke:var(--line);stroke-width:2;stroke-dasharray:2 7;stroke-linecap:round;fill:none} .home{fill:none;stroke:var(--line);stroke-width:1.5;stroke-dasharray:7 6}
+  .go{fill:var(--go)} .back{fill:var(--back)} .glow{fill:none;stroke:var(--go);stroke-width:3;opacity:0} .glow.b{stroke:var(--back)}
+  .cap{font-size:17px;fill:var(--ink);text-anchor:middle;opacity:0} .num{fill:var(--go);font-weight:700}
+  .p{opacity:0} text.c{text-anchor:middle}
+  @keyframes out1{0%,12%{opacity:0;transform:translateX(0)}13%{opacity:1}22%{opacity:1;transform:translateX(106px)}23%,100%{opacity:0;transform:translateX(106px)}}
+  @keyframes out2{0%,24%{opacity:0;transform:translateX(0)}25%{opacity:1}34%{opacity:1;transform:translateX(106px)}35%,100%{opacity:0;transform:translateX(106px)}}
+  @keyframes in2{0%,56%{opacity:0;transform:translateX(0)}57%{opacity:1}66%{opacity:1;transform:translateX(-106px)}67%,100%{opacity:0;transform:translateX(-106px)}}
+  @keyframes in1{0%,68%{opacity:0;transform:translateX(0)}69%{opacity:1}78%{opacity:1;transform:translateX(-106px)}79%,100%{opacity:0;transform:translateX(-106px)}}
+  .o1{animation:out1 12s linear infinite}.o2{animation:out2 12s linear infinite}.i2{animation:in2 12s linear infinite}.i1{animation:in1 12s linear infinite}
+  @keyframes g1{0%{opacity:1}12%{opacity:1}14%,78%{opacity:0}80%,99%{opacity:1}100%{opacity:1}} @keyframes g2{0%,22%{opacity:0}23%,26%{opacity:1}28%,66%{opacity:0}67%,70%{opacity:1}72%,100%{opacity:0}} @keyframes g3{0%,34%{opacity:0}36%,55%{opacity:1}57%,100%{opacity:0}}
+  .g1{animation:g1 12s linear infinite}.g2{animation:g2 12s linear infinite}.g3{animation:g3 12s linear infinite}
+  @keyframes c1{0%,11%{opacity:1}13%,100%{opacity:0}} @keyframes c2{0%,12%{opacity:0}14%,33%{opacity:1}35%,100%{opacity:0}} @keyframes c3{0%,34%{opacity:0}36%,55%{opacity:1}57%,100%{opacity:0}} @keyframes c4{0%,56%{opacity:0}58%,77%{opacity:1}79%,100%{opacity:0}} @keyframes c5{0%,78%{opacity:0}80%,98%{opacity:1}100%{opacity:0}}
+  .c1{animation:c1 12s linear infinite}.c2{animation:c2 12s linear infinite}.c3{animation:c3 12s linear infinite}.c4{animation:c4 12s linear infinite}.c5{animation:c5 12s linear infinite}
+  @keyframes press{0%,40%{transform:translate(34px,12px)}44%,47%{transform:translate(0,0)}50%,100%{transform:translate(34px,12px)}} .cursor{animation:press 12s ease-in-out infinite}
+  @keyframes btn{0%,44%{fill:var(--go)}45%,56%{fill:#b3403a}57%,86%{fill:#b3403a}90%,100%{fill:var(--go)}} .btn{animation:btn 12s linear infinite}
+  @media (prefers-reduced-motion: reduce) { *{animation:none!important} .c3{opacity:1} .p{opacity:1} }
+</style>
+<rect class="paper" width="960" height="400" rx="14"/>
+<rect class="home" x="24" y="44" width="912" height="268" rx="14"/><text class="s" x="40" y="34">These three run on your computer. Your editor may use an online AI model.</text>
+<path class="wire" d="M262 172H368M592 172H698"/><path class="wire" d="M262 196H368M592 196H698"/>
+
+<rect class="card" x="48" y="84" width="212" height="196" rx="12"/><rect class="glow g1" x="48" y="84" width="212" height="196" rx="12"/>
+<text class="h c" x="154" y="116">Your editor</text><text class="s c" x="154" y="138">with its AI agent</text>
+<rect class="paper" x="64" y="156" width="180" height="62" rx="8"/><text class="m" x="76" y="182">The Save button is</text><text class="m" x="76" y="202">broken. Fix it.</text>
+<text class="s c" x="154" y="246">VS Code, Cursor,</text><text class="s c" x="154" y="264">Antigravity, Claude Code…</text>
+
+<rect class="card" x="370" y="104" width="220" height="156" rx="12"/><rect class="glow g2" x="370" y="104" width="220" height="156" rx="12"/>
+<text class="h c" x="480" y="140">Gods Hand server</text><text class="s c" x="480" y="164">started by your editor</text><text class="m c" x="480" y="200">npx godshand</text><text class="s c" x="480" y="232">shared by all your editors</text>
+
+<rect class="card" x="700" y="84" width="212" height="196" rx="12"/><rect class="glow b g3" x="700" y="84" width="212" height="196" rx="12"/>
+<text class="h c" x="806" y="116">Your Chrome</text><text class="s c" x="806" y="138">with the extension</text>
+<rect class="paper" x="716" y="154" width="180" height="84" rx="8"/><circle cx="728" cy="165" r="3" fill="#b3403a"/><circle cx="738" cy="165" r="3" fill="#a8691a"/><circle cx="748" cy="165" r="3" fill="#2f7d4f"/>
+<rect class="btn" x="766" y="184" width="80" height="30" rx="6"/><text x="806" y="204" font-size="14" font-weight="600" fill="#fff" text-anchor="middle">Save</text>
+<path class="cursor" d="M812 202l0 20 5-4 4 9 4-2-4-9 7-1z" fill="#202224" stroke="#fff" stroke-width="1.4"/><text class="s c" x="806" y="264">the tabs you already use</text>
+
+<circle class="p go o1" cx="262" cy="172" r="7"/><circle class="p go o2" cx="592" cy="172" r="7"/><circle class="p back i2" cx="698" cy="196" r="7"/><circle class="p back i1" cx="368" cy="196" r="7"/>
+
+<g transform="translate(480 358)"><text class="cap c1"><tspan class="num">1 </tspan>You ask in your own words.</text><text class="cap c2"><tspan class="num">2 </tspan>The agent sends what to do: click “Save”, then look for problems.</text><text class="cap c3"><tspan class="num">3 </tspan>The extension does it in your real tab and watches everything that happens.</text><text class="cap c4"><tspan class="num">4 </tspan>What it found travels back: the error, the line, and the server's answer.</text><text class="cap c5"><tspan class="num">5 </tspan>The agent fixes your code and checks the page again.</text></g>
+</svg>

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 // Drives the built server and extension against a real Chrome with a throwaway profile.
 // Usage: npm run build && npm run test:e2e   (CHROME_PATH overrides the browser)
 import assert from "node:assert/strict";
@@ -77,7 +78,25 @@ gear.onclick=()=>document.querySelector(".panel")?close():show("Settings",[["<di
 const FEED = `<!doctype html><meta charset=utf-8><title>Feed</title><style>body{margin:0}#side{position:fixed;top:0;left:0;width:260px;bottom:0;overflow:auto;background:#eee}#side div{height:60px}main{margin-left:270px}article{height:160px;border:1px solid}</style><nav id=side></nav><main id=list></main><iframe src="/never" width=10 height=10></iframe><script>let q=0;setInterval(()=>fetch("/slow?"+(q++)),400);
 for(let i=0;i<40;i++)side.insertAdjacentHTML("beforeend","<div><a href=#>Menu "+i+"</a></div>");let n=0;const more=()=>{for(let i=0;i<10&&n<40;i++)list.insertAdjacentHTML("beforeend","<article><h3>Post "+(++n)+"</h3><p>"+(n===17||n===26?"Visiting an old lighthouse on the coast, part ":"Some ordinary words about the day, part ")+n+"</p><button>Like</button></article>")};more();let busy=false;
 addEventListener("scroll",()=>{if(!busy&&n<40&&scrollY+innerHeight>document.body.scrollHeight-300){busy=true;fetch("/slow").then(()=>{more();busy=false})}})</script>`;
+const EXAM = { page: readFileSync(new URL("exam/index.html", import.meta.url)), script: readFileSync(new URL("exam/app.js", import.meta.url), "utf8") };
+const answer = (response, body, status = 200, wait = 0) => setTimeout(() => { response.writeHead(status, { "content-type": "application/json" }); response.end(JSON.stringify(body)); }, wait);
+/** A shop with planted faults. Most raise no error at all. */
+function exam(request, response) {
+  const { pathname, searchParams } = new URL(request.url, "http://x");
+  if (pathname === "/exam") { response.writeHead(200, { "content-type": "text/html" }); response.end(EXAM.page); }
+  else if (pathname === "/app.js") { response.writeHead(200, { "content-type": "text/javascript" }); response.end(EXAM.script); }
+  else if (pathname === "/rates") answer(response, {});
+  else if (pathname === "/api/products") answer(response, Array.from({ length: 12 }, (_, index) => index + 1));
+  else if (pathname.startsWith("/api/product/")) answer(response, { name: `Product ${pathname.split("/").pop()}` }, 200, 60);
+  else if (pathname === "/api/cart") answer(response, { items: [{ name: "Tea", price: 120 }, { name: "Rice", price: 480 }] });
+  else if (pathname === "/api/search") answer(response, { text: `Results for ${searchParams.get("q")}` }, 200, searchParams.get("q").length < 3 ? 900 : 100);
+  else if (pathname === "/api/order") answer(response, { ok: true }, 201, 40);
+  else if (pathname === "/api/pay") answer(response, { error: "card gateway timeout: GATEWAY_URL is not set" }, 502, 120);
+  else return false;
+  return true;
+}
 const site = createServer((request, response) => {
+  if (exam(request, response)) return;
   if (request.url === "/feed") { response.writeHead(200, { "content-type": "text/html" }); response.end(FEED); return; }
   if (request.url === "/player") { response.writeHead(200, { "content-type": "text/html" }); response.end(PLAYER); return; }
   if (request.url === "/never") return; // An advert that never finishes loading.
@@ -809,6 +828,29 @@ try {
     assert.equal((await agent.call("page_read", { tabId: inside })).errorCode, "SITE_BLOCKED");
     await set({ blockedSites: [] });
     assert.match((await agent.call("page_read", { tabId: mail })).url, /mail[.]test/);
+  });
+  await check("debugging exam: finds the faults of a broken shop, also those without an error", async () => {
+    const shop = (await go("open_tab", { url: `${origin}/exam`, screenshot: false })).tabId;
+    await agent.call("page_debug"); await sleep(1_800);
+    await agent.call("page_debug", { include: ["caught"] });
+    const used = await agent.call("page_steps", { tabId: shop, steps: [{ action: "left_click", target: "Search" }, { action: "type", text: "te" }, { action: "wait", duration: 0.2 }, { action: "type", text: "a" }, { action: "wait", duration: 1.2 }, { action: "left_click", target: "Save order" }, { action: "left_click", target: "Apply coupon" }, { action: "left_click", target: "Pay now" }, { action: "wait", duration: 2.5 }] });
+    assert.equal(used.status, "ok", JSON.stringify({ ...used, picture: undefined }).slice(0, 400));
+    const report = await agent.call("page_debug", { tabId: shop });
+    const [errors, silent] = [JSON.stringify(report.issues), (report.page.silentProblems ?? []).join("\n")];
+    const save = await agent.call("page_inspect", { tabId: shop, target: "Save order" });
+    const faults = {
+      "missing logo": /logo\.png/.test(errors), "blocked by CORS": /CORS/.test(errors), "unhandled rejection": /missing site id/.test(errors),
+      "server error with its reason": /GATEWAY_URL is not set/.test(errors), "crash with file and line": /reading 'id'.*app\.js:\d+/.test(errors), "error the code hides": /Caught and hidden.*reading 'code'/.test(errors),
+      "order sent twice": /POST \/api\/order was sent 2 times/.test(silent), "old answer wins": /wrong order/.test(silent), "requests one by one": /12 separate|11 separate/.test(silent),
+      "NaN shown": /NaN/.test(silent), "invisible text": /almost invisible.*Free delivery/.test(silent), "text cut off": /cut off/.test(silent), "page too wide": /wider than the window.*div#wide/.test(silent),
+      "covered button": /"Subscribe" cannot be clicked: div#promo, which is invisible/.test(silent), "message off screen": /outside the screen.*Payment failed/.test(silent), "no label": /no label.*input#email/.test(silent),
+      "freeze": /froze for/.test(silent), "expired session": /"session" expired/.test(silent), "memory leak": /Memory leak/.test(silent), "handler attached twice": /2 times/.test(JSON.stringify(save.code.attachedMoreThanOnce ?? "")),
+    };
+    const missed = Object.keys(faults).filter((name) => !faults[name]);
+    console.log(`      found ${Object.keys(faults).length - missed.length} of ${Object.keys(faults).length} planted faults`);
+    if (process.env.EXAM) console.log(JSON.stringify(report.page.silentProblems, null, 1), JSON.stringify(save.code));
+    assert.deepEqual(missed, [], `missed: ${missed}\n${silent}\n${errors.slice(0, 1500)}`);
+    await go("close_tab", { tabId: shop });
   });
   await check("main switch: turning it off stops at once, and it stays as the user left it", async () => {
     const waiting = agent.call("page_computer", { action: "play", tabId: mail, notes: Array.from({ length: 20 }, (_, i) => ({ at: i * 400, key: "a" })) });

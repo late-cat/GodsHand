@@ -18,9 +18,16 @@ function markup(element: Element): string {
   return html.length > 1_500 ? `${html.slice(0, 1_500)}…` : html;
 }
 
+export const MARK = "data-gods-hand-target";
+
 /** Reasons a control might not respond, stated as facts rather than guesses. */
 export function inspectElement(element: Element): Record<string, unknown> {
-  element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+  const { top, left, bottom, right } = element.getBoundingClientRect();
+  if (top < 0 || left < 0 || bottom > innerHeight || right > innerWidth) element.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+  // A mark finds this very element from outside, also when something covers it or the page is scrolled.
+  const mark = crypto.randomUUID();
+  element.setAttribute(MARK, mark);
+  setTimeout(() => { if (element.getAttribute(MARK) === mark) element.removeAttribute(MARK); }, 4_000);
   const rect = element.getBoundingClientRect();
   const style = getComputedStyle(element);
   const center = { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
@@ -45,7 +52,7 @@ export function inspectElement(element: Element): Record<string, unknown> {
     box: { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) },
     styles: Object.fromEntries(STYLES.map((name) => [name, style.getPropertyValue(name)])),
     ...(form ? { form: { action: form.getAttribute("action"), method: form.method, invalidFields: invalid.length } } : {}),
-    point: center,
+    mark,
     // Links, form fields and submit buttons act without any script.
     worksAlone: element.matches("a[href], input, select, textarea, label, summary") || (form != null && (element as HTMLButtonElement).type === "submit"),
   };

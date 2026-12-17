@@ -23,7 +23,7 @@ export const phase5Schemas = {
     since: z.number().int().nonnegative().optional(),
     waitMs: z.number().int().min(0).max(45_000).optional(),
     includeLogs: z.boolean().optional(),
-    include: z.array(z.enum(["requests", "storage", "performance"])).max(3).optional(),
+    include: z.array(z.enum(["requests", "storage", "performance", "caught"])).max(4).optional(),
     limit: z.number().int().min(1).max(100).optional(),
   }).strict(),
   page_reload: z.object({ tabId }).strict(),

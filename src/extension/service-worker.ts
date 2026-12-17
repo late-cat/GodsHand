@@ -925,12 +925,16 @@ async function debugRead(payload: Phase5Payloads["debug_read"], context: Request
   }
   let page: Record<string, unknown>;
   try {
-    page = await scheduleAgentRequest(await currentAgent(tabId, 0, context), "page_problems", {}, context);
+    const agent = await currentAgent(tabId, 0, context);
+    page = await scheduleAgentRequest(agent, "page_problems", {}, context);
+    const [seen, unseen] = await Promise.all([scheduleAgentRequest(agent, "audit", {}, context).then(({ silent }) => silent as string[]).catch(() => []), debugCapture.silent(tabId, siteOf)]);
+    if (seen.length + unseen.length > 0) page = { ...page, silentProblems: [...unseen, ...seen].slice(0, 25) };
   } catch (error) {
     page = { unavailable: errorMessage(error) };
   }
   const current = await chrome.tabs.get(tabId).catch(() => tab);
   const wanted = new Set(payload.include ?? []);
+  const hunting = wanted.has("caught") ? await debugCapture.hunt(tabId).catch(() => undefined) : undefined;
   const facts = wanted.has("storage") || wanted.has("performance")
     ? await currentAgent(tabId, 0, context).then((agent) => scheduleAgentRequest(agent, "page_facts", {}, context)).catch(() => ({} as Record<string, unknown>)) : {};
   return {
@@ -938,6 +942,7 @@ async function debugRead(payload: Phase5Payloads["debug_read"], context: Request
     ...(debugCapture.setSite(tabId, siteOf(current.url)), debugCapture.read(tabId, payload)),
     ...(newIssue === undefined ? {} : { newIssueWhileWaiting: newIssue }),
     page,
+    ...(hunting === false ? { caught: "Watching for a minute for errors that the page catches and hides. Do what goes wrong now, then call page_debug again with since" } : {}),
     ...(wanted.has("requests") ? { requests: debugCapture.requests(tabId) } : {}),
     ...(wanted.has("storage") ? { storage: facts.storage } : {}),
     ...(wanted.has("performance") ? { performance: facts.performance } : {}),
@@ -1196,17 +1201,17 @@ async function inspectPage(payload: Phase5Payloads["page_inspect"], context: Req
   await getDebuggerController().attach(tabId, inputOptions(context));
   await debugCapture.start(tabId);
   const { agent, node } = await resolveTarget(tabId, { action: "left_click", target: payload.target, ref: payload.ref, within: payload.within }, "click", context);
-  const { point, worksAlone, ...facts } = await scheduleAgentRequest(agent, "element_inspect", { ref: node.ref }, context) as { point: { x: number; y: number }; worksAlone: boolean };
+  const { mark, worksAlone, ...facts } = await scheduleAgentRequest(agent, "element_inspect", { ref: node.ref }, context) as { mark: string; worksAlone: boolean };
   const query = (method: string, params?: Record<string, unknown>): Promise<unknown> => getDebuggerController().query(tabId, method, params, inputOptions(context));
   let code: Record<string, unknown>;
   try {
     // Script addresses are only reported while this domain is on, and it slows the page, so it is brief.
     await query("Debugger.enable");
-    code = agent.frameId === 0 ? await inspectCode(query, point, (id) => debugCapture.scriptUrl(tabId, id), worksAlone) : { unavailable: "The element is inside an embedded frame" };
+    code = agent.frameId === 0 ? await inspectCode(query, mark, (id) => debugCapture.scriptUrl(tabId, id), worksAlone) : { unavailable: "The element is inside an embedded frame" };
   } catch (error) {
     code = { unavailable: errorMessage(error) };
   } finally {
-    await query("Debugger.disable").catch(() => undefined);
+    if (!debugCapture.isHunting(tabId)) await query("Debugger.disable").catch(() => undefined);
   }
   return { tabId, name: node.name, ...facts, code, untrustedContent: true };
 }

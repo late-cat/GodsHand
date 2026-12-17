@@ -47,6 +47,7 @@ export const AGENT_REQUEST_TIMEOUTS = {
   nearby: 3_000,
   link_at: 1_500,
   opened: 1_500,
+  audit: 5_000,
   scroll_spot: 1_500,
   scroll_outcome: 4_000,
   piano_keys: 6_000,

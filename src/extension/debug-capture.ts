@@ -1,3 +1,4 @@
+import { auditTraffic, type Exchange } from "./traffic-audit.js";
 import { redactSecrets, redactUrl } from "../observation/redaction.js";
 
 /** What one debugger connection needs; kept narrow so capture can be tested without Chrome. */
@@ -42,6 +43,11 @@ interface TabCapture {
   requests: Map<string, TrackedRequest>;
   /** One line per finished request, oldest first. */
   finished: string[];
+  exchanges: Exchange[];
+  /** Counts of listeners and elements, to see whether they only ever grow. */
+  counts: Array<{ at: number; load: number; listeners: number; nodes: number }>;
+  /** Set while errors the page catches itself are being watched. */
+  hunting?: { until: number; pauses: number; timer: ReturnType<typeof setTimeout> };
   scripts: Map<string, string>;
   lastDocumentRequest?: string;
   mainFrame?: string;
@@ -149,6 +155,74 @@ export class DebugCapture {
   public constructor(private readonly transport: DebugTransport) {}
 
   public isActive(tabId: number): boolean { return this.tabs.has(tabId); }
+  /** Patterns across requests, and things that only grow. */
+  public async silent(tabId: number, siteOf: SiteOf): Promise<string[]> {
+    const tab = this.tabs.get(tabId);
+    if (!tab) return [];
+    await this.count(tabId, tab);
+    const found = auditTraffic(tab.exchanges, (url) => !tab.site || siteOf(url) === tab.site);
+    const [first, last] = [tab.counts.find(({ load }) => load === tab.load), tab.counts.at(-1)];
+    if (first && last && last.at - first.at > 3_000) {
+      const [listeners, nodes, seconds] = [last.listeners - first.listeners, last.nodes - first.nodes, (last.at - first.at) / 1_000];
+      // A page that is still building itself grows too, so look whether it goes on.
+      let growing = listeners > 500 && listeners / seconds > 20;
+      if (growing) {
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+        await this.count(tabId, tab);
+        growing = tab.counts.at(-1)!.listeners - last.listeners > 30;
+      }
+      if (growing) found.push(`Memory leak: ${listeners} more event listeners and ${Math.max(0, nodes)} more elements than ${Math.round(seconds)}s ago. Something creates them repeatedly and never removes them, for example in a timer or on every render`);
+    }
+    return found;
+  }
+
+  private async count(tabId: number, tab: TabCapture): Promise<void> {
+    try {
+      await this.transport.send(tabId, "Performance.enable");
+      const { metrics } = await this.transport.send(tabId, "Performance.getMetrics") as { metrics: Array<{ name: string; value: number }> };
+      const value = (name: string): number => metrics.find((metric) => metric.name === name)?.value ?? 0;
+      tab.counts.push({ at: Date.now(), load: tab.load, listeners: value("JSEventListeners"), nodes: value("Nodes") });
+      if (tab.counts.length > 50) tab.counts.splice(1, 1);
+    } catch { /* Only this check is missing then. */ }
+  }
+
+  /**
+   * Reports errors that the page's own code catches and hides. Chrome pauses at each one
+   * for a moment, which slows a page down, so it lasts a minute or a hundred errors.
+   */
+  public async hunt(tabId: number): Promise<boolean> {
+    const tab = this.tabs.get(tabId);
+    if (!tab) return false;
+    if (tab.hunting) return true;
+    await this.transport.send(tabId, "Debugger.enable");
+    await this.transport.send(tabId, "Debugger.setPauseOnExceptions", { state: "all" });
+    tab.hunting = { until: Date.now() + 60_000, pauses: 0, timer: setTimeout(() => { void this.endHunt(tabId); }, 60_000) };
+    return false;
+  }
+
+  public isHunting(tabId: number): boolean { return this.tabs.get(tabId)?.hunting !== undefined; }
+
+  public async endHunt(tabId: number): Promise<void> {
+    const tab = this.tabs.get(tabId);
+    if (!tab?.hunting) return;
+    clearTimeout(tab.hunting.timer);
+    delete tab.hunting;
+    await this.transport.send(tabId, "Debugger.disable").catch(() => undefined);
+  }
+
+  private onPaused(tabId: number, tab: TabCapture, params: Json): void {
+    void this.transport.send(tabId, "Debugger.resume").catch(() => undefined);
+    const data = record(params.data);
+    if (!["exception", "promiseRejection"].includes(String(params.reason)) || data.uncaught === true) return;
+    const [frame] = Array.isArray(params.callFrames) ? params.callFrames.map(record) : [];
+    const place = record(frame?.location);
+    const url = text(frame?.url) ?? tab.scripts.get(String(place.scriptId));
+    const what = (text(data.description) ?? text(data.value) ?? "an error").split("\n")[0]!;
+    this.add(tab, { kind: "exception", level: "warning", load: tab.load, message: clean(`Caught and hidden by the page's own code: ${what}`),
+      ...(url ? { where: `${text(frame?.functionName) ?? "(anonymous)"} (${redactUrl(url)}:${Number(place.lineNumber) + 1}:${Number(place.columnNumber) + 1})` } : {}) });
+    if (tab.hunting && (tab.hunting.pauses += 1) >= 100) void this.endHunt(tabId);
+  }
+
   public requests(tabId: number): string[] { return [...this.tabs.get(tabId)?.finished ?? []]; }
   public scriptUrl(tabId: number, scriptId: string): string | undefined { return this.tabs.get(tabId)?.scripts.get(scriptId); }
   /**
@@ -178,7 +252,7 @@ export class DebugCapture {
     const pending = this.starting.get(tabId);
     if (pending) return pending;
     const work = (async () => {
-      this.tabs.set(tabId, { startedAt: new Date().toISOString(), load: 1, issues: [], requests: new Map(), site: "", traffic: 0, finished: [], scripts: new Map(), waiters: new Set() });
+      this.tabs.set(tabId, { startedAt: new Date().toISOString(), load: 1, issues: [], requests: new Map(), site: "", traffic: 0, finished: [], exchanges: [], counts: [], scripts: new Map(), waiters: new Set() });
       try {
         await this.transport.send(tabId, "Network.enable", { maxPostDataSize: 16_384 });
         await this.transport.send(tabId, "Page.enable");
@@ -187,6 +261,8 @@ export class DebugCapture {
         if (mainFrame !== undefined) this.tabs.get(tabId)!.mainFrame = mainFrame;
         await this.transport.send(tabId, "Runtime.enable");
         await this.transport.send(tabId, "Log.enable");
+        const started = this.tabs.get(tabId);
+        if (started) void this.count(tabId, started);
       } catch (error) {
         this.stop(tabId);
         throw error;
@@ -228,6 +304,7 @@ export class DebugCapture {
     switch (method) {
       case "Runtime.consoleAPICalled": return this.onConsole(tab, params);
       case "Debugger.scriptParsed": if (text(params.url)) tab.scripts.set(String(params.scriptId), String(params.url)); return;
+      case "Debugger.paused": return this.onPaused(tabId, tab, params);
       case "Runtime.exceptionThrown": return this.onException(tab, params);
       case "Log.entryAdded": return this.onLog(tab, record(params.entry));
       case "Runtime.executionContextsCleared": return this.onNewDocument(tab);
@@ -349,6 +426,7 @@ export class DebugCapture {
   }
 
   private onNewDocument(tab: TabCapture): void {
+    tab.exchanges = [];
     delete tab.leaving;
     tab.load += 1;
     const document = tab.lastDocumentRequest === undefined ? undefined : tab.requests.get(tab.lastDocumentRequest);
@@ -419,6 +497,9 @@ export class DebugCapture {
   private remember(tab: TabCapture, request: TrackedRequest, outcome: string): void {
     tab.finished.push(`${outcome} ${request.method} ${request.url} (${request.type ?? "Other"}, ${Date.now() - request.startedAt}ms)`);
     if (tab.finished.length > 150) tab.finished.shift();
+    if (isAdHost(request.url) || request.load !== tab.load) return;
+    tab.exchanges.push({ method: request.method, url: request.url, startedAt: request.startedAt, endedAt: Date.now(), ...(request.type === undefined ? {} : { type: request.type }), ...(request.startedBy?.[0] === undefined ? {} : { caller: request.startedBy[0] }) });
+    if (tab.exchanges.length > 400) tab.exchanges.shift();
   }
 
   private addRequest(tab: TabCapture, tracked: TrackedRequest): void {
