@@ -174,7 +174,7 @@ To run it from source, load `dist/extension` in Chrome and run `node dist/main.j
 
 Raise the version in `package.json` and push to `main`: GitHub tests it and uploads it to npm, where the owner approves it before anyone gets it.
 
-`GODS_HAND_BRIDGE_PORT` changes the port (also change it in the extension's settings). `GODS_HAND_ALLOWED_ORIGINS` replaces the accepted extension IDs. `GODS_HAND_ADVANCED=1` adds the older low-level tools, and the recipe tools when Supabase is configured. The guide and privacy policy are in [docs](docs), and text for the Chrome Web Store is in [store/listing.md](store/listing.md).
+`GODS_HAND_BRIDGE_PORT` changes the port (also change it in the extension's settings). `GODS_HAND_ALLOWED_ORIGINS` replaces the accepted extension IDs. `GODS_HAND_ADVANCED=1` adds the older low-level tools. The guide and privacy policy are in [docs](docs), and text for the Chrome Web Store is in [store/listing.md](store/listing.md).
 
 ## Licence
 

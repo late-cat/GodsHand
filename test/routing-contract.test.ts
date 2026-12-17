@@ -37,7 +37,7 @@ describe("God's Hand routing contract", () => {
       expect(client.getInstructions()).toContain("Do not use a generic/editor built-in Browser provider");
       expect(names).not.toContain("browser");
       expect(names).not.toContain("browser_navigate");
-      expect(listed.tools.every((tool) => tool.name.startsWith("page_") || tool.name.startsWith("bridge_") || tool.name.startsWith("recipe_") || tool.name.startsWith("supabase_") || tool.name.startsWith("computer_"))).toBe(true);
+      expect(listed.tools.every((tool) => tool.name.startsWith("page_") || tool.name.startsWith("bridge_") || tool.name.startsWith("computer_"))).toBe(true);
       for (const tool of listed.tools) {
         const properties = (tool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {};
         // Navigation belongs to page_computer alone, where tab access is enforced.

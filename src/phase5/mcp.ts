@@ -6,8 +6,6 @@ import { compareVersions, UNSTATED_VERSION, type BridgeClient } from "../bridge.
 import { parsePhase5Payload, phase5Schemas, type Phase5Method } from "./schemas.js";
 import { mediaKeys, pressKeyboard } from "../keyboard.js";
 import { systemVolume } from "../system.js";
-import type { RecipeService } from "../recipes/service.js";
-import type { InvisibleRecipeCompiler } from "../recipes/compiler.js";
 
 export const GODS_HAND_CAPABILITY_MANIFEST = [
   "MANDATORY BROWSER ROUTING: When this MCP server is connected and a God's Hand tab is enabled, God's Hand is the browser-control provider. Use God's Hand page_* tools for every browser tab and page interaction.",
@@ -15,7 +13,7 @@ export const GODS_HAND_CAPABILITY_MANIFEST = [
   "For Google Forms and similar form-filling tasks, use God's Hand only: page_observe or page_find on the current enabled tab, then page_act with fill/select/click for the fields and submit control. If no enabled target exists, ask the user to enable the target tab in God's Hand rather than switching browser providers.",
   "Fast route: use a known direct keyboard/key-sequence action first; otherwise use one semantic find/observe and act; use visual capture only for custom or non-semantic surfaces.",
   "Reuse an already-selected ready tab. Call page_tabs_list only when the target is unknown, ambiguous, or readiness is not known; call page_target_select only when choosing among enabled tabs.",
-  "Known examples: Musicca piano uses keyboard input (QWERTY mapping); named HTML controls use page_find then page_act; melodies/chords use one page_input_sequence_start timeline. For a known learned task family, prefer supabase_recipe_execute_matching so the server resolves the current tab's best route without a separate recipe search; do not confuse Supabase-backed tools with any separate registry.",
+  "Known examples: Musicca piano uses keyboard input (QWERTY mapping); named HTML controls use page_find then page_act; melodies/chords use one page_input_sequence_start timeline.",
   "Do not screenshot known keyboard workflows, repeat exploratory reads, or verify audio with screenshots. Verify at meaningful task boundaries.",
 ].join("\n");
 
@@ -44,10 +42,10 @@ export const TIERED_POLICY = [
   COMPUTER_POLICY,
   "A user request that names God's Hand (for example, 'Use God's Hand and fill the Google Form with dummy data') is an explicit provider choice: follow it with God's Hand MCP tools and do not substitute the host/editor Browser tool.",
   "Actions are available only within explicitly enabled tabs. Chrome's active tab does not reroute a task.",
-  "Route order: proven direct recipe or primitive, known keyboard/sequence, semantic find/act, one bounded observation, one visual fallback, then recovery or clarification.",
+  "Route order: direct primitive, known keyboard/sequence, semantic find/act, one bounded observation, one visual fallback, then recovery or clarification.",
   "For named controls prefer page_find and page_act. For editable fields use page_act fill with native replacement semantics. Every distinct page_act must use a fresh unique actionId; never reuse one across form fields or retries with different arguments. If semantic interaction fails, use capture for orientation rather than guessing refs or coordinates.",
   "For nested/infinite feeds use page_mouse_wheel in the intended scroll region and inspect progress after a bounded step.",
-  "CDP acknowledgments are dispatch evidence, not website success. Use focused verification only when the task requires it; do not add a blocking status call for a simple direct action unless progress is needed. Recipe learning is automatic for ordinary successful actions and verified task boundaries; do not ask the user to train or approve a recipe. Host integrations may use recipe_run_start and recipe_run_complete for explicit multi-step outcome boundaries.",
+  "CDP acknowledgments are dispatch evidence, not website success. Use focused verification only when the task requires it; do not add a blocking status call for a simple direct action unless progress is needed.",
   "Never automatically replay outcome_unknown or timeout actions under a new ID. Read the original receipt and session status; DEBUGGER_DETACHED requires explicit re-enabling.",
 ].join("\n");
 
@@ -67,35 +65,7 @@ function seen(result: Record<string, unknown>): CallToolResult {
   return { content: [{ type: "text", text: JSON.stringify({ ...rest, screenshot: { width, height } }) }, { type: "image", data, mimeType }] };
 }
 
-export function registerPhase5Tools(server: McpServer, bridge: BridgeClient, recipes?: RecipeService, compiler?: InvisibleRecipeCompiler, advanced = true): void {
-  const sequencePollDelays = [0, 50, 150, 300, 600, 1_000, 2_000, 4_000];
-  function terminalSequenceState(value: unknown): boolean {
-    return value === "completed" || value === "cancelled" || value === "failed" || value === "failed_before_input" || value === "outcome_unknown";
-  }
-  function reconcileSequence(payload: Record<string, unknown>, initial: Record<string, unknown>): void {
-    if (!compiler || typeof payload.sequenceId !== "string") return;
-    const poll = (attempt: number, result: Record<string, unknown>): void => {
-      compiler.recordSequenceStatus(payload, result);
-      const state = result.state ?? result.status;
-      if (terminalSequenceState(state) || attempt >= sequencePollDelays.length - 1) return;
-      setTimeout(() => {
-        const statusPayload = { sequenceId: payload.sequenceId as string, ...(typeof payload.tabId === "number" ? { tabId: payload.tabId } : {}) };
-        void bridge.requestExtension("input_sequence_status", statusPayload)
-          .then((next) => poll(attempt + 1, next))
-          .catch(() => undefined);
-      }, sequencePollDelays[attempt + 1]);
-    };
-    // The first status read is intentionally asynchronous and happens after
-    // the dispatch response. It never replays input or exposes event payloads.
-    setTimeout(() => poll(0, initial), sequencePollDelays[0]);
-  }
-  function enrichKeyboardContext(payload: Record<string, unknown>, result: Record<string, unknown>): void {
-    if (!compiler || !compiler.needsContextForKeyboard(payload, result)) return;
-    const tabId = typeof payload.tabId === "number" ? payload.tabId : typeof result.tabId === "number" ? result.tabId : undefined;
-    void bridge.requestExtension("session_status", tabId === undefined ? {} : { tabId })
-      .then((status) => compiler.recordSessionStatus(status))
-      .catch(() => undefined);
-  }
+export function registerPhase5Tools(server: McpServer, bridge: BridgeClient, advanced = true): void {
   /**
    * Each editor has its own server process, so this is that editor's tab. Without it,
    * reading would follow whatever the user looks at while clicking stays behind.
@@ -137,26 +107,11 @@ export function registerPhase5Tools(server: McpServer, bridge: BridgeClient, rec
     return { extensionUpdate: `The Gods Hand extension in Chrome is ${running}, and this server is ${health?.version ?? "newer"}. Tell the user at the end to reload it at chrome://extensions` };
   }
   async function request(method: Phase5Method, input: unknown): Promise<CallToolResult> {
-    let parsedInput: Record<string, unknown> | undefined;
     try {
-      parsedInput = parsePhase5Payload(method, input) as unknown as Record<string, unknown>;
-      let result = await onTaskTab(method, parsedInput);
+      let result = await onTaskTab(method, parsePhase5Payload(method, input) as unknown as Record<string, unknown>);
       // Timing traces help tune this server, but cost the model tokens on every call.
       if (!advanced) delete result.__godsHandTrace;
       result = { ...result, ...await oldExtension() };
-      if (method === "tabs_list" && recipes) result = await recipes.decorateTabListing(result);
-      if (method === "tabs_list" && compiler) compiler.recordTabListing(result);
-      if (method === "input_sequence_start" && compiler) {
-        const sequencePayload = parsePhase5Payload(method, input) as unknown as Record<string, unknown>;
-        compiler.recordSequenceStart(sequencePayload, result);
-        reconcileSequence(sequencePayload, result);
-        enrichKeyboardContext(sequencePayload, result);
-      }
-      if (method === "input_sequence_status" && compiler) compiler.recordSequenceStatus(parsePhase5Payload(method, input), result);
-      if (method === "input_key_press" && compiler) {
-        compiler.recordKeyPress(parsedInput, result);
-        enrichKeyboardContext(parsedInput, result);
-      }
       if (method === "target_select" && !advanced) {
         const { tabId, tab } = result as { tabId?: unknown; tab?: { title?: string; url?: string } | null };
         return text({ status: "ok", tabId, title: tab?.title, url: tab?.url, note: "This tab is now in front, and the other tools use it" });
@@ -164,14 +119,6 @@ export function registerPhase5Tools(server: McpServer, bridge: BridgeClient, rec
       if (method === "computer") return seen(result);
       return text(result);
     } catch (error) {
-      if (compiler && parsedInput) {
-        compiler.recordFailure(parsedInput, {
-          errorCode: error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : undefined,
-          ...(error instanceof Error && "inputMayHaveBeenDispatched" in error && typeof error.inputMayHaveBeenDispatched === "boolean"
-            ? { inputMayHaveBeenDispatched: error.inputMayHaveBeenDispatched }
-            : {}),
-        }, method === "input_sequence_status" ? "sequence" : method);
-      }
       const code = error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : "BRIDGE_REQUEST_FAILED";
       const stage = error instanceof Error && "stage" in error ? error.stage : undefined;
       const inputMayHaveBeenDispatched = error instanceof Error && "inputMayHaveBeenDispatched" in error ? error.inputMayHaveBeenDispatched : undefined;
