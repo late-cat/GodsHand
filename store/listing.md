@@ -55,7 +55,7 @@ While a tab is in use, Chrome shows a bar saying that Gods Hand started debuggin
 **Permission reasons:**
 
 - **debugger:** Reads console errors and failed requests, takes screenshots, and sends clicks and keys to the pages the agent works on. These are the main functions, and no other API provides them.
-- **scripting:** Reads the text and controls of the pages the agent works on.
+- **scripting:** Reads the text and controls of the pages the agent works on. When asked, it also reads other addresses of the same site, such as a log file.
 - **tabGroups:** Keeps the tabs that the agent opens together in a named group, so that the user can tell them from their own.
 - **storage:** Keeps settings and, until Chrome closes, the recent activity list.
 - **alarms:** Reconnects to the editor after Chrome puts the extension to sleep.

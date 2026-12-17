@@ -1,4 +1,5 @@
-import { redactSecrets } from "./redaction.js";
+import { pickLines, type Picked } from "./lines.js";
+import { redactPlainSecrets, redactSecrets } from "./redaction.js";
 
 const TAGS = new Set("H1 H2 H3 H4 H5 H6 P BR HR B STRONG I EM U S SPAN DIV UL OL LI A TABLE THEAD TBODY TR TD TH BLOCKQUOTE CODE PRE SUB SUP MARK".split(" "));
 const DROPPED = new Set("SCRIPT STYLE IFRAME OBJECT EMBED SVG MATH TEMPLATE LINK META TITLE NOSCRIPT IMG VIDEO AUDIO FORM INPUT BUTTON".split(" "));
@@ -240,6 +241,14 @@ export async function readText(): Promise<{ text: string; document: boolean; are
   return { ...await wholeText(), area: innerWidth * innerHeight };
 }
 
+/** Looks through all the text of the page, however far it is scrolled. */
+export async function searchText(options: { find?: string | undefined; tail?: number | undefined }): Promise<Picked & { area: number }> {
+  const doc = isGoogleDoc() ? await googleDocText() : undefined;
+  return { ...pickLines(redactPlainSecrets(tidy(doc ?? document.body?.innerText ?? "")), options), area: innerWidth * innerHeight };
+}
+
+const tidy = (value: string): string => redactSecrets(value.replace(/[ \t\u00a0]+/g, " ").replace(/\s*\n\s*/g, "\n").trim());
+
 const ASIDE = "nav, aside, [role=navigation], [role=banner], [role=complementary], [role=contentinfo]";
 
 /** True once the main part of the page has been scrolled away from its start. */
@@ -315,7 +324,6 @@ function textFromScreen(limit = 5_000): string {
 }
 
 async function wholeText(): Promise<{ text: string; document: boolean }> {
-  const tidy = (value: string): string => redactSecrets(value.replace(/[ \t\u00a0]+/g, " ").replace(/\s*\n\s*/g, "\n").trim());
   const doc = isGoogleDoc() ? await googleDocText() : undefined;
   if (doc === undefined && document.body && scrolledAway()) {
     const text = tidy(textFromScreen());

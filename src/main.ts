@@ -52,7 +52,8 @@ const bridge = new SharedBridge({
   port: readPort(process.env.GODS_HAND_BRIDGE_PORT),
   allowedOrigins: trustedOrigins(),
   extensionWaitMs: EXTENSION_WAIT_MS,
-  openBrowser: openChrome,
+  // The tests switch this off: they have a browser of their own and must not touch the user's.
+  ...(process.env.GODS_HAND_OPEN_CHROME === "0" ? {} : { openBrowser: openChrome }),
   retireOlder: retireOlderServer,
   peerSecret: readPeerSecret(),
   version: VERSION,

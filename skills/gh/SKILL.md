@@ -56,7 +56,13 @@ On pages with many similar items, such as YouTube, shops and lists, add `within`
 
 `C4` is middle C, `:0.5` is half a beat, `[C4 E4 G4]:2` is a chord, `-` is a rest. Give both `tune` and `bass` so it sounds full.
 
-**Read the page:** `page_read` with `{}`. It includes the text of a Google Doc.
+**Read the page:** `page_read` with `{}`. It includes the text of a Google Doc. In a log or other long text, `{"find": "error"}` returns only the lines with those words and `{"tail": 50}` the last lines.
+
+**Read data behind the page**, such as an API answer or a log file on the same site: `page_fetch` with `{"url": "/api/orders?limit=5"}`. It uses the user's sign-in and stays on the page. `find` and `tail` work here too. Never fetch an address that changes something.
+
+**Wait for something slow**, such as a build or an upload: `{"action": "wait", "text": "Deploy complete", "duration": 45}` ends as soon as those words appear. Add `"gone": true` to wait until they disappear. Do not guess seconds.
+
+If a result has `signIn`, ask the user to sign in on that tab, and go on when they have. If it says `TAB_CLOSED`, nothing was done: open the page again.
 
 **Something is wrong on the page**
 

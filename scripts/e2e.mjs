@@ -78,6 +78,16 @@ gear.onclick=()=>document.querySelector(".panel")?close():show("Settings",[["<di
 const FEED = `<!doctype html><meta charset=utf-8><title>Feed</title><style>body{margin:0}#side{position:fixed;top:0;left:0;width:260px;bottom:0;overflow:auto;background:#eee}#side div{height:60px}main{margin-left:270px}article{height:160px;border:1px solid}</style><nav id=side></nav><main id=list></main><iframe src="/never" width=10 height=10></iframe><script>let q=0;setInterval(()=>fetch("/slow?"+(q++)),400);
 for(let i=0;i<40;i++)side.insertAdjacentHTML("beforeend","<div><a href=#>Menu "+i+"</a></div>");let n=0;const more=()=>{for(let i=0;i<10&&n<40;i++)list.insertAdjacentHTML("beforeend","<article><h3>Post "+(++n)+"</h3><p>"+(n===17||n===26?"Visiting an old lighthouse on the coast, part ":"Some ordinary words about the day, part ")+n+"</p><button>Like</button></article>")};more();let busy=false;
 addEventListener("scroll",()=>{if(!busy&&n<40&&scrollY+innerHeight>document.body.scrollHeight-300){busy=true;fetch("/slow").then(()=>{more();busy=false})}})</script>`;
+// A console like a cloud provider's: a log in an embedded frame, styled radio buttons, and work that takes a while.
+const CONSOLE = `<!doctype html><meta charset=utf-8><title>Console</title><h1>Deployments</h1><style>.r{position:relative;width:200px;height:30px}.r input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0}.r label{position:absolute;inset:0;background:#eef}.far input{position:absolute;width:1px;height:1px;clip-path:inset(50%)}</style>
+<div class=r><input type=radio name=k id=app checked><label for=app>Application</label></div><div class=r><input type=radio name=k id=plat><label for=plat>Platform</label></div>
+<div class=far style="position:relative"><input type=checkbox id=agree aria-label="Accept terms"><label for=agree style="margin-left:60px"><span style="display:inline-block;width:40px;height:20px;background:#8c8"></span></label></div>
+<button id=run>Deploy</button><p id=state>Idle</p><iframe src="/logframe" width=600 height=200></iframe>
+<script>run.onclick=()=>{state.textContent="Building";setTimeout(()=>{state.textContent="Deploy complete"},1500);setTimeout(()=>{history.pushState({},"","/console/done")},2500)}</script>`;
+const LOG = `${Array.from({ length: 6_000 }, (_, i) => `2026-01-01 line ${i + 1} ${i === 2_500 ? "FATAL disk is full" : "ok"}`).join("\n")}\n`;
+const SIGN_IN = { "/signin-form": `<title>Acme</title><h1>Welcome back</h1><input type=email placeholder=Email><input type=password>`, "/signin-first": `<title>Sign in to Acme</title><h1>Sign in</h1><input type=email name=user><button>Next</button>`,
+  "/signin-scan": `<title>Chat Web</title><div>Scan to log in</div><canvas width=200 height=200 style="background:#ccc"></canvas>` };
+const NOT_SIGN_IN = { "/home": `<title>Acme shop</title><a href=#>Log in</a><h1>Summer sale</h1><input type=email placeholder="Newsletter"><button>Join</button><img width=200 height=200>`, "/password": `<title>Settings</title><h1>Change password</h1><input type=password><input type=password autocomplete=new-password>` };
 const EXAM = { page: readFileSync(new URL("exam/index.html", import.meta.url)), script: readFileSync(new URL("exam/app.js", import.meta.url), "utf8") };
 const answer = (response, body, status = 200, wait = 0) => setTimeout(() => { response.writeHead(status, { "content-type": "application/json" }); response.end(JSON.stringify(body)); }, wait);
 /** A shop with planted faults. Most raise no error at all. */
@@ -99,6 +109,17 @@ const site = createServer((request, response) => {
   if (exam(request, response)) return;
   if (request.url === "/feed") { response.writeHead(200, { "content-type": "text/html" }); response.end(FEED); return; }
   if (request.url === "/player") { response.writeHead(200, { "content-type": "text/html" }); response.end(PLAYER); return; }
+  const html = (body) => { response.writeHead(200, { "content-type": "text/html" }); response.end(body); };
+  if (request.url.startsWith("/console")) { html(CONSOLE); return; }
+  if (request.url === "/logframe") { html(`<!doctype html><pre>${LOG}</pre>`); return; }
+  if (request.url === "/app.log") { response.writeHead(200, { "content-type": "text/plain" }); response.end(LOG); return; }
+  if (SIGN_IN[request.url] ?? NOT_SIGN_IN[request.url]) { html(`<!doctype html>${SIGN_IN[request.url] ?? NOT_SIGN_IN[request.url]}`); return; }
+  if (request.url === "/api/me") { const signedIn = /sid=42/.test(request.headers.cookie ?? ""); response.writeHead(signedIn ? 200 : 401, { "content-type": "application/json" }); response.end(JSON.stringify({ signedIn, api_key: "sk-abcdefghijklmnopqrstuvwx" })); return; }
+  if (request.url === "/api/leave") { response.writeHead(302, { location: `http://other.test:${site.address().port}/inner` }); response.end(); return; }
+  if (request.url === "/api/hang") return;
+  // Signing in by way of another site, slowly.
+  if (request.url === "/sso") { setTimeout(() => { response.writeHead(200, { "content-type": "text/html" }); response.end(`<script>location.href="http://other.test:${site.address().port}/sso-2"</script>`); }, 100); return; }
+  if (request.url === "/sso-2") { setTimeout(() => { response.writeHead(200, { "content-type": "text/html" }); response.end("<title>Arrived</title><h1>Welcome</h1>"); }, 4_500); return; }
   if (request.url === "/never") return; // An advert that never finishes loading.
   if (request.url.startsWith("/lab")) { response.writeHead(200, { "content-type": "text/html" }); response.end(request.url === "/lab" ? LAB : LAB_INSIDE); return; }
   if (request.url === "/slow" || request.url.startsWith("/slow?")) { setTimeout(() => response.end("ok"), 700); return; }
@@ -123,9 +144,9 @@ const site = createServer((request, response) => {
   } else { response.writeHead(404); response.end("nope"); }
 });
 
-function mcp(name) {
-  const child = spawn(process.execPath, [join(work, "server/main.js")], {
-    cwd: work, env: { PATH: process.env.PATH, HOME: work, GODS_HAND_BRIDGE_PORT: String(PORT), ...(name === "one" ? { GODS_HAND_ADVANCED: "1" } : {}) }, stdio: ["pipe", "pipe", "pipe"],
+function mcp(name, folder = "server") {
+  const child = spawn(process.execPath, [join(work, `${folder}/main.js`)], {
+    cwd: work, env: { PATH: process.env.PATH, HOME: work, GODS_HAND_BRIDGE_PORT: String(PORT), GODS_HAND_OPEN_CHROME: "0", ...(name === "one" ? { GODS_HAND_ADVANCED: "1" } : {}) }, stdio: ["pipe", "pipe", "pipe"],
   });
   children.push(child);
   if (process.env.VERBOSE) child.stderr.on("data", (data) => console.error(`[${name}] ${String(data).trim()}`));
@@ -699,6 +720,28 @@ try {
     assert.match(await iconTitle(home), /can use this tab/);
     one.call = back.call;
   });
+  await check("a request this extension does not know is answered, and other work carries on", async () => {
+    for (const child of children.slice(1)) child.kill();
+    await sleep(700);
+    await cp(join(work, "server"), join(work, "server-next"), { recursive: true });
+    const schemas = join(work, "server-next/phase5/schemas.js");
+    const source = await readFile(schemas, "utf8");
+    assert.ok(source.includes('"caught"'));
+    await writeFile(schemas, source.replace('"caught"', '"caught", "from-the-future"'));
+    const next = mcp("next", "server-next"); await next.start();
+    await next.call("page_read");
+    const [working, unknown] = await Promise.all([next.call("page_computer", { action: "wait", duration: 1.5 }), sleep(400).then(() => next.call("page_debug", { include: ["from-the-future"] }))]);
+    assert.equal(unknown.errorCode, "EXTENSION_OUTDATED", JSON.stringify(unknown));
+    assert.match(unknown.message, /extension in Chrome is \d+\.\d+\.\d+/);
+    assert.equal(working.status, "ok", JSON.stringify(working).slice(0, 300));
+    const started = Date.now();
+    assert.equal((await next.call("page_read")).title, "Fixture shop");
+    assert.ok(Date.now() - started < 2_000, "had to connect again");
+    for (const child of children.slice(1)) child.kill();
+    await sleep(700);
+    const back = mcp("five"); await back.start(); await back.call("page_read");
+    one.call = back.call;
+  });
   await check("clicks while another tab is in front", async () => {
     const before = Number(await evaluate("count.textContent"));
     const tabId = home;
@@ -807,6 +850,90 @@ try {
     assert.match((await agent.call("page_read")).text.slice(0, 900), /lighthouse/);
     console.log(`      read ${result.screens} screens in ${Date.now() - started}ms`);
     assert.equal((await agent.call("page_explore", { lookFor: ["submarine"], screens: 3 })).found.length, 0);
+  });
+  await check("reads the end of a log, and finds a line in it, also inside an embedded frame", async () => {
+    await go("navigate", { url: on("news.test", "/console") });
+    const end = await agent.call("page_read", { tail: 3 });
+    assert.match(end.text, /line 6000 ok$/, JSON.stringify(end).slice(0, 400));
+    const found = await agent.call("page_read", { find: "fatal" });
+    assert.equal(found.matches, 1, JSON.stringify(found).slice(0, 400));
+    assert.match(found.text, /2501: .*FATAL disk is full/);
+    assert.ok(found.text.length < 200);
+    assert.equal((await agent.call("page_read", { find: "no such words" })).matches, 0);
+    await go("navigate", { url: on("news.test", "/console?again") });
+    await go("wait", { text: "line 5990 ok", duration: 6 });
+  });
+  await check("clicks a radio button and a checkbox that are hidden behind their labels", async () => {
+    const tab = (await tabs()).find(({ active }) => active).id;
+    const state = () => inPopup(`chrome.scripting.executeScript({ target: { tabId: ${tab} }, func: () => [document.querySelector("#plat").checked, document.querySelector("#agree").checked] }).then(([{ result }]) => result)`);
+    await go("left_click", { target: "Platform" });
+    assert.deepEqual(await state(), [true, false]);
+    await go("left_click", { target: "Accept terms" });
+    assert.deepEqual(await state(), [true, true]);
+  });
+  await check("waits for words to come, to go, and for an address, and gives up when told", async () => {
+    const steps = await agent.call("page_steps", { steps: [{ action: "left_click", target: "Deploy" }, { action: "wait", text: "deploy complete" }, { action: "wait", url: "/console/done", duration: 8 }] });
+    assert.equal(steps.status, "ok", JSON.stringify(steps).slice(0, 400));
+    assert.ok(steps.waitedMs < 3_000, JSON.stringify(steps));
+    await go("left_click", { target: "Deploy" });
+    const gone = await go("wait", { text: "Building", gone: true });
+    assert.ok(gone.waitedMs > 500 && gone.waitedMs < 4_000 && !gone.note, JSON.stringify(gone));
+    const started = Date.now();
+    const never = await agent.call("page_computer", { action: "wait", text: "Rollback", duration: 2 });
+    assert.equal(never.errorCode, "WAIT_TIMED_OUT", JSON.stringify(never));
+    assert.ok(Date.now() - started < 4_500);
+    // The page is replaced while it waits.
+    await inPopup(`chrome.tabs.query({ active: true }).then(([tab]) => { setTimeout(() => chrome.tabs.update(tab.id, { url: ${JSON.stringify(on("news.test", "/slow-story"))} }), 500) })`);
+    assert.ok((await go("wait", { text: "It arrived", duration: 15 })).waitedMs > 2_000);
+  });
+  await check("reads other addresses of the same site with its sign-in, and only of that site", async () => {
+    await go("navigate", { url: on("news.test", "/console") });
+    const tab = (await tabs()).find(({ active }) => active).id;
+    assert.equal((await agent.call("page_fetch", { url: "/api/me" })).httpStatus, 401);
+    await inPopup(`chrome.scripting.executeScript({ target: { tabId: ${tab} }, func: () => { document.cookie = "sid=42;path=/" } })`);
+    const me = await agent.call("page_fetch", { url: "/api/me" });
+    assert.ok(me.httpStatus === 200 && /"signedIn":true/.test(me.text), JSON.stringify(me));
+    assert.ok(!JSON.stringify(me).includes("sk-abcdefghijklmnop"), "leaked a key");
+    const log = await agent.call("page_fetch", { url: "/app.log", tail: 2 });
+    assert.match(log.text, /line 5999 ok\n.*line 6000 ok$/, JSON.stringify(log).slice(0, 300));
+    assert.equal((await agent.call("page_fetch", { url: on("mail.test", "/api/me") })).errorCode, "OTHER_SITE");
+    assert.equal((await agent.call("page_fetch", { url: "//mail.test/api/me" })).errorCode, "OTHER_SITE");
+    assert.equal((await agent.call("page_fetch", { url: "file:///etc/hosts" })).errorCode, "OTHER_SITE");
+    assert.equal((await agent.call("page_fetch", { url: "/api/leave" })).errorCode, "FETCH_FAILED");
+    assert.equal((await agent.call("page_fetch", { url: "/account/logout" })).errorCode, "MAY_CHANGE_SOMETHING");
+    assert.match((await tabs()).find(({ id }) => id === tab).url, /console/, "left the page");
+    await inPopup("chrome.storage.local.set({ controlEnabled: false })"); await sleep(300);
+    assert.equal((await agent.call("page_fetch", { url: "/api/me" })).errorCode, "CONTROL_OFF");
+    await inPopup("chrome.storage.local.set({ controlEnabled: true })"); await sleep(300);
+  });
+  await check("says when a page needs a sign-in, and not on ordinary pages", async () => {
+    for (const path of Object.keys(SIGN_IN)) {
+      await go("navigate", { url: on("news.test", path), screenshot: false });
+      assert.match((await agent.call("page_read")).signIn ?? "", /sign in/, path);
+    }
+    const opened = await go("open_tab", { url: on("news.test", "/signin-scan") });
+    assert.match(opened.signIn ?? "", /sign in/); await go("close_tab");
+    for (const path of Object.keys(NOT_SIGN_IN)) {
+      await go("navigate", { url: on("news.test", path), screenshot: false });
+      assert.equal((await agent.call("page_read")).signIn, undefined, path);
+    }
+  });
+  await check("opens a page that goes through a slow sign-in redirect on another site", async () => {
+    const opened = await go("open_tab", { url: on("news.test", "/sso") });
+    assert.equal((await go("wait", { text: "Welcome", duration: 12 })).tabId, opened.tabId);
+    assert.match((await agent.call("page_read")).url, /other[.]test/);
+    await go("close_tab");
+  });
+  await check("a closed tab stops the work instead of moving it into the user's page", async () => {
+    await agent.call("page_target_select", { tabId: mail });
+    const mine2 = (await go("open_tab", { url: on("news.test", "/editors") })).tabId;
+    await inPopup(`chrome.tabs.remove(${mine2})`); await sleep(400);
+    await inPopup(`chrome.tabs.update(${mail}, { active: true })`); await sleep(300);
+    const before = await inPopup(`chrome.scripting.executeScript({ target: { tabId: ${mail} }, func: () => { document.querySelector("#name").focus(); return document.querySelector("#name").value } }).then(([{ result }]) => result)`);
+    const typed = await agent.call("page_computer", { action: "type", text: "into the wrong page" });
+    assert.equal(typed.errorCode, "TAB_CLOSED", JSON.stringify(typed));
+    assert.equal(await inPopup(`chrome.scripting.executeScript({ target: { tabId: ${mail} }, func: () => document.querySelector("#name").value }).then(([{ result }]) => result)`), before);
+    assert.match((await agent.call("page_read")).url, /mail[.]test/);
   });
   await check("main switch: going to another site leaves the user's page alone", async () => {
     await agent.call("page_target_select", { tabId: mail });

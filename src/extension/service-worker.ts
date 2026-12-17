@@ -4,6 +4,7 @@ import {
   createSuccessResponse,
   encodeBridgeMessage,
   parseBridgeMessage,
+  unreadableRequest,
   type BridgeMessage,
   type BridgeRequest,
 } from "../protocol.js";
@@ -156,6 +157,7 @@ const computer = new ComputerTool({
     await scheduleAgentRequest(agent, "act_logical", { actionId: crypto.randomUUID(), ref: node.ref, kind: "select", value: request.text }, context);
     return node.name;
   },
+  waitFor: (tabId, request, context) => waitFor(tabId, request, context),
   openedTabs: (tabId, since) => adoptOpenedTabs(tabId, since),
   noteLink: async (tabId, at, context) => {
     lastClick.set(tabId, Date.now());
@@ -171,10 +173,11 @@ const computer = new ComputerTool({
     const [focus, problems, opened] = await Promise.all([
       scheduleAgentRequest(agent, "focus_info", {}, context), scheduleAgentRequest(agent, "page_problems", {}, context),
       scheduleAgentRequest(agent, "opened", {}, context).catch(() => ({})),
-    ]) as unknown as [{ kind: string; name: string }, { visibleErrors: Array<{ text: string }> }, Record<string, unknown>];
+    ]) as unknown as [{ kind: string; name: string }, { visibleErrors: Array<{ text: string }>; signIn?: string }, Record<string, unknown>];
     return {
       title: (tab.title ?? "").slice(0, 120), url: redactUrl(tab.url ?? ""),
       ...opened,
+      ...(problems.signIn ? { signIn: problems.signIn } : {}),
       ...(focus.name ? { cursorIn: focus.name } : {}),
       ...(problems.visibleErrors.length ? { messages: problems.visibleErrors.slice(0, 4).map(({ text }) => text.slice(0, 160)) } : {}),
     };
@@ -858,14 +861,19 @@ async function viewedTab(): Promise<chrome.tabs.Tab | undefined> {
 async function allowCoveredTab(tab: chrome.tabs.Tab | undefined): Promise<boolean> {
   if (tab?.id === undefined || !covered(tab.url)) return false;
   const tabId = tab.id;
-  // A page on its way to another site is granted once it gets there.
-  for (let attempt = 0; attempt < 30 && tab?.pendingUrl && originFromUrl(tab.pendingUrl) !== originFromUrl(tab.url); attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    tab = await chrome.tabs.get(tabId).catch(() => undefined);
-  }
+  tab = await arrived(tabId, 3_000);
   if (!tab || !covered(tab.url)) return false;
   await sessions.enable(tabId, "all");
   return true;
+}
+
+/** A page on its way to another site, as through a chain of sign-in redirects, is granted once it gets there. */
+async function arrived(tabId: number, limitMs: number): Promise<chrome.tabs.Tab | undefined> {
+  for (const end = Date.now() + limitMs; ;) {
+    const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+    if (!tab || Date.now() >= end || (originFromUrl(tab.url) && (!tab.pendingUrl || originFromUrl(tab.pendingUrl) === originFromUrl(tab.url)))) return tab;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
 }
 
 /** Gives a request a usable tab when the user has not chosen one by hand. */
@@ -1219,8 +1227,80 @@ async function inspectPage(payload: Phase5Payloads["page_inspect"], context: Req
 /** Structure and table cells: their words are in the text already, and they crowd out the buttons. */
 const QUIET_ROLES = new Set(["generic", "presentation", "none", "row", "gridcell", "cell", "columnheader", "rowheader", "grid", "region", "article", "tabpanel", "group"]);
 
+/** Words looked for are often inside an embedded frame, as with the log viewers of cloud consoles. */
+async function searchPage(tabId: number, options: { find?: string | undefined; tail?: number | undefined }, context: RequestContext): Promise<Record<string, unknown>> {
+  // Frames on a page that has only just loaded are not listening yet.
+  await ensureAgents(tabId, context);
+  type Found = { text: string; lines: number; matches?: number; more?: string; area: number; signIn?: string };
+  const main = await scheduleAgentRequest(await currentAgent(tabId, 0, context), "page_text", options, context) as unknown as Found;
+  const inside = (await Promise.all([...agentConnections.values()].filter((agent) => agent.ready && agent.tabId === tabId && agent.frameId !== 0 && !isAdHost(agent.url)).slice(0, 12).map(async (agent) => {
+    const answer = scheduleAgentRequest(agent, "page_text", options, context) as Promise<unknown> as Promise<Found>;
+    return Promise.race([answer, new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), FRAME_PATIENCE_MS))]).catch(() => undefined);
+  }))).filter((found): found is Found => found !== undefined && found.text !== "" && (options.find !== undefined || found.area > 40_000));
+  const matches = [main, ...inside].reduce((sum, found) => sum + (found.matches ?? 0), 0);
+  const more = [main, ...inside].find((found) => found.more)?.more;
+  const tab = await chrome.tabs.get(tabId);
+  return {
+    tabId, title: (tab.title ?? "").slice(0, 200), url: redactUrl(tab.url ?? ""),
+    text: [main.text, ...inside.map((found) => `[Inside an embedded frame]\n${found.text}`)].filter(Boolean).join("\n\n").slice(0, 24_000),
+    lines: main.lines,
+    ...(options.find === undefined ? {} : { matches }),
+    ...(options.find !== undefined && matches === 0 ? { note: "Not in the text that is loaded. A page that loads more as it scrolls can be searched with page_explore" } : more ? { more } : {}),
+    ...(main.signIn ? { signIn: main.signIn } : {}),
+    untrustedContent: true,
+  };
+}
+
+/** Reads another address of the tab's own site with its sign-in, as a script on the page could. */
+async function fetchPage(payload: Phase5Payloads["fetch_page"], context: RequestContext): Promise<Record<string, unknown>> {
+  const tabId = await debugTarget(payload.tabId, context);
+  const { url, find, tail } = payload;
+  const answer = await scheduleAgentRequest(await currentAgent(tabId, 0, context), "page_fetch", { url, find, tail }, context);
+  return { status: "ok", tabId, ...answer, untrustedContent: true };
+}
+
+/** Waits for words or an address. The page may load another document meanwhile, so it asks again each time. */
+async function waitFor(tabId: number, request: Phase5Payloads["computer"], context: RequestContext): Promise<Record<string, unknown>> {
+  const startedAt = Date.now();
+  // Leaves room to describe the page afterwards within the same request.
+  const limit = Math.min((request.duration ?? 20) * 1_000, context.deadline.remainingMs("computer.wait") - 7_000);
+  const { text, url, gone = false } = request;
+  let before = false;
+  for (let attempt = 0; ; attempt += 1) {
+    // Stops at once when the user closes the tab or switches access off.
+    await resolveSessionTab(tabId, context);
+    if (debugCapture.dialog(tabId)) return { waitedMs: Date.now() - startedAt };
+    const there = url !== undefined ? ((await chrome.tabs.get(tabId)).url ?? "").includes(url) : undefined;
+    const shown = text === undefined ? undefined : await textShown(tabId, text, attempt % 6 === 0, context);
+    before ||= shown === true;
+    if (there !== false && (text === undefined || shown === !gone)) {
+      return { waitedMs: Date.now() - startedAt, ...(gone && !before ? { note: "Those words were not on the page when the wait began" } : {}) };
+    }
+    if (Date.now() - startedAt >= limit) {
+      const what = there === false ? `The address never contained "${url!.slice(0, 80)}"` : `"${text!.slice(0, 80)}" ${gone ? "is still on the page" : "did not appear"}`;
+      throw Object.assign(new Error(`${what} after ${Math.round((Date.now() - startedAt) / 1_000)} seconds. Look at the page with page_read before waiting longer`), { code: "WAIT_TIMED_OUT", inputMayHaveBeenDispatched: false });
+    }
+    await context.run("computer.wait", () => new Promise((resolve) => setTimeout(resolve, 250)));
+  }
+}
+
+/** Undefined while the page is between two documents and cannot say. */
+async function textShown(tabId: number, text: string, newFrames: boolean, context: RequestContext): Promise<boolean | undefined> {
+  const ask = async (agent: AgentConnection): Promise<boolean> => (await scheduleAgentRequest(agent, "has_text", { text }, context)).shown === true;
+  try {
+    const main = await currentAgent(tabId, 0, context);
+    if (await ask(main)) return true;
+    // Connecting embedded frames takes a moment, so new ones are looked for only now and then.
+    if (newFrames) await ensureAgents(tabId, context);
+    const frames = [...agentConnections.values()].filter((agent) => agent.ready && agent.tabId === tabId && agent.frameId !== 0 && !isAdHost(agent.url)).slice(0, 12);
+    const answers = await Promise.all(frames.map((agent) => Promise.race([ask(agent), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), FRAME_PATIENCE_MS))]).catch(() => false)));
+    return answers.includes(true);
+  } catch { return undefined; }
+}
+
 async function readPage(payload: Phase5Payloads["read_page"], context: RequestContext): Promise<Record<string, unknown>> {
   const tabId = await debugTarget(payload.tabId, context);
+  if (payload.find !== undefined || payload.tail !== undefined) return searchPage(tabId, { find: payload.find, tail: payload.tail }, context);
   const limit = payload.limit ?? 60;
   // Without a query the caller wants the gist: what is on screen and has a name.
   const everything = payload.query !== undefined;
@@ -1234,7 +1314,7 @@ async function readPage(payload: Phase5Payloads["read_page"], context: RequestCo
   })).slice(0, limit);
   const main = frames.find(({ frame }) => frame.frameId === 0) ?? frames[0]!;
   const page = payload.text === false || everything ? undefined
-    : await scheduleAgentRequest(await currentAgent(tabId, 0, context), "page_text", {}, context) as unknown as { text: string; document: boolean };
+    : await scheduleAgentRequest(await currentAgent(tabId, 0, context), "page_text", {}, context) as unknown as { text: string; document: boolean; signIn?: string };
   // Labs, players and checkouts often live entirely inside an embedded frame.
   const inside = page === undefined || page.document ? [] : await Promise.all([...agentConnections.values()].filter((agent) => agent.ready && agent.tabId === tabId && agent.frameId !== 0 && !isAdHost(agent.url)).slice(0, 12).map(async (agent) => {
     const none = { text: "", area: 0 };
@@ -1250,6 +1330,8 @@ async function readPage(payload: Phase5Payloads["read_page"], context: RequestCo
     controls: controls.join("\n"),
     ...(page?.document || frames.some(({ snapshot }) => snapshot.omittedNodeCount > 0) ? { more: "Some controls are not listed; narrow with query" } : {}),
     ...(text === undefined ? {} : { text: text.length > 5_000 ? `${text.slice(0, 5_000)}…` : text }),
+    ...(text !== undefined && text.length > 5_000 ? { longer: "The text goes on. Use find for certain words, or tail for the end" } : {}),
+    ...(page?.signIn ? { signIn: page.signIn } : {}),
     untrustedContent: true,
   };
 }
@@ -1265,14 +1347,21 @@ async function openTab(payload: Phase5Payloads["computer"], context: RequestCont
   }
   const opened = (await openAgentTab(payload.url!, sessions.selectedTabId)).id!;
   await settleNavigation(opened, context, async () => undefined, true);
-  const landed = (await chrome.tabs.get(opened)).url;
+  const landed = (await arrived(opened, 15_000))?.url;
   if (isBlocked(landed)) throw refuse("SITE_BLOCKED", landed);
-  await sessions.enable(opened, scope);
+  try { await sessions.enable(opened, scope); }
+  catch (error) {
+    if (!["TAB_NAVIGATING", "ORIGIN_UNAVAILABLE"].includes(errorCode(error))) throw error;
+    throw Object.assign(new Error(`The page opened as tab ${opened}, but is still loading. Do not open it again: give it a moment, then use page_target_select with that tabId`), { code: errorCode(error) });
+  }
   await sessions.select(opened);
   // The request stays tied to the tab it started from, so the new tab gets its own budget.
   const next = new RequestContext(context.deadline.deadlineAt, context.traceId);
-  try { return { ...await computer.run(opened, { action: "screenshot" }, next), action: payload.action, note: why ?? "This is now the selected tab" }; }
-  finally { next.close(); }
+  try {
+    const seen = await computer.run(opened, { action: "screenshot" }, next);
+    const { signIn } = await currentAgent(opened, 0, next).then((agent) => scheduleAgentRequest(agent, "page_problems", {}, next)).catch(() => ({} as Record<string, unknown>));
+    return { ...seen, action: payload.action, note: why ?? "This is now the selected tab", ...(signIn ? { signIn } : {}) };
+  } finally { next.close(); }
 }
 
 async function closeTab(payload: Phase5Payloads["computer"], context: RequestContext): Promise<Record<string, unknown>> {
@@ -1399,7 +1488,8 @@ async function runComputer(payload: Phase5Payloads["computer"], context: Request
   // With no web page open yet, navigating opens one.
   if (payload.action === "navigate" && payload.tabId === undefined && !sessions.get() && access.mode === "all" && !covered((await viewedTab())?.url)) return openTab(payload, context);
   if (access.mode === "chosen" && payload.action === "navigate" && payload.tabId === undefined && !sessions.get() && isLocalUrl(payload.url) && await autoLocalhost()) {
-    const tab = await chrome.tabs.create({ url: payload.url! });
+    const tab = await chrome.tabs.create({ url: payload.url!, active: false });
+    await chrome.tabs.update(tab.id!, { active: true });
     await settleNavigation(tab.id!, context, async () => undefined, true);
     await sessions.enable(tab.id!, "local");
     await sessions.select(tab.id!);
@@ -1431,7 +1521,7 @@ async function reloadPage(requestedTabId: number | undefined, context: RequestCo
 const PASSIVE_ACTIONS = new Set(["screenshot", "zoom", "wait", "cursor_position"]);
 function changesPage(request: BridgeRequest): boolean {
   if (request.method === "computer") return !PASSIVE_ACTIONS.has(request.payload.action);
-  return ["page_reload", "write_page", "play_tune", "act", "scroll", "semantic_drag", "input_sequence_start", "input_key_press", "media_control"].includes(request.method);
+  return ["page_reload", "fetch_page", "write_page", "play_tune", "act", "scroll", "semantic_drag", "input_sequence_start", "input_key_press", "media_control"].includes(request.method);
 }
 
 /** Plain words for the activity list. Typed text is left out because it can be private. */
@@ -1439,6 +1529,7 @@ function describeRequest(request: BridgeRequest): string | undefined {
   switch (request.method) {
     case "debug_read": return request.payload.waitMs ? "Watched for errors" : "Checked for errors";
     case "read_page": return "Read the page";
+    case "fetch_page": return `Read ${redactUrl(request.payload.url).slice(0, 80)}`;
     case "page_inspect": return `Inspected ${request.payload.target ?? "an element"}`;
     case "page_reload": return "Reloaded the page";
     case "play_tune": return "Played a tune";
@@ -1454,7 +1545,7 @@ function describeRequest(request: BridgeRequest): string | undefined {
 
 /** Work stays on its tab when the user looks at another one, so the agent is told rather than moved. */
 async function otherTabInView(request: BridgeRequest, usedTabId: number | undefined): Promise<Record<string, unknown> | undefined> {
-  if (usedTabId === undefined || !["debug_read", "read_page", "page_inspect", "computer", "write_page", "play_tune", "page_reload"].includes(request.method)) return undefined;
+  if (usedTabId === undefined || !["debug_read", "read_page", "fetch_page", "page_inspect", "computer", "write_page", "play_tune", "page_reload"].includes(request.method)) return undefined;
   if (request.method === "computer" && request.payload.screenshot === false) return undefined;
   const [viewed] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   if (viewed?.id === undefined || viewed.id === usedTabId || !(sessions.get(viewed.id) || covered(viewed.url))) return undefined;
@@ -1493,6 +1584,7 @@ async function handleBridgeRequest(request: BridgeRequest, context: RequestConte
     case "play_tune": return playTune(request.payload, context);
     case "write_page": return writePage(request.payload, context);
     case "read_page": return readPage(request.payload, context);
+    case "fetch_page": return fetchPage(request.payload, context);
     case "page_reload": return reloadPage(request.payload.tabId, context);
     case "tabs_list": return listTabs(context);
     case "action_status": return context.run("action.status", () => actionJournal.status(request.payload.actionId, request.payload.tabId));
@@ -1539,6 +1631,13 @@ function handleBridgeMessage(messageText: string, source: WebSocket): void {
   try {
     message = parseBridgeMessage(messageText);
   } catch {
+    // A newer server asks for something this version does not know. Hanging up would also
+    // fail every other request under way, in every open editor.
+    const request = authenticated ? unreadableRequest(messageText) : undefined;
+    if (request) {
+      sendBridge(createErrorResponse(request, "EXTENSION_OUTDATED", `The Gods Hand extension in Chrome is ${chrome.runtime.getManifest().version} and does not know this request. Ask the user to update or reload it at chrome://extensions`, "request.read", false), source);
+      return;
+    }
     closeBridgeSocket("invalid bridge message");
     return;
   }
@@ -1607,7 +1706,8 @@ async function connectToBroker(): Promise<void> {
         protocolVersion: 1,
         clientType: "extension",
         clientId: chrome.runtime.id,
-        capabilities: ["phase1.ping", "phase2.observe", "phase3.act", "phase4.frames", "phase4.shadow-dom", "control.deadlines", "control.tabs", "control.input-sequence", "debug.read", "page.write", "page.play", "page.within"],
+        version: chrome.runtime.getManifest().version,
+        capabilities: ["phase1.ping", "phase2.observe", "phase3.act", "phase4.frames", "phase4.shadow-dom", "control.deadlines", "control.tabs", "control.input-sequence", "debug.read", "page.write", "page.play", "page.within", "page.find", "page.fetch", "page.wait", "debug.caught"],
       });
       handshakeRequestId = hello.id;
       sendBridge(hello, candidate);

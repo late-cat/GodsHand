@@ -7,6 +7,8 @@ export interface PageProblems {
   overlay?: string;
   /** Nothing is rendered: typical of a crash during startup. */
   blank: boolean;
+  /** Set when nothing more can be done here until someone signs in. */
+  signIn?: string;
 }
 
 const ERROR_SELECTOR = [
@@ -56,6 +58,30 @@ function nearbyControl(element: Element): string | undefined {
   return control ? squash((control as HTMLElement).innerText || control.getAttribute("aria-label") || control.getAttribute("value"), 60) || undefined : undefined;
 }
 
+const SIGN_IN = "This page asks for a sign-in. Unless the user gave test details for it, ask them to sign in on this tab, then go on. Do not enter passwords or codes for them";
+
+/**
+ * A page whose whole purpose is signing in. A "Log in" link in the corner of an ordinary
+ * page does not count, so it needs a short page and a way to sign in on it.
+ */
+export function asksToSignIn(): string | undefined {
+  const words = document.body?.innerText ?? "";
+  if (words.length > 3_000) return undefined;
+  const passwords = [...document.querySelectorAll<HTMLInputElement>("input[type=password]")].filter(visible);
+  if (passwords.length === 1 && passwords[0]!.autocomplete !== "new-password") return SIGN_IN;
+  if (passwords.length > 0) return undefined;
+  const says = /^(please )?(log|sign)[ -]?in\b|\b(log|sign)[ -]?in (to|with|required)\b/i;
+  const titles = [document.title, ...[...document.querySelectorAll("h1, h2, [role=heading]")].filter(visible).map((element) => element.textContent ?? "")];
+  const asks = titles.some((title) => title.trim().length < 90 && says.test(title.trim()));
+  const field = [...document.querySelectorAll("input[type=email], input[type=tel], input[autocomplete*=username], input[name*=user i], input[name*=login i]")].some(visible);
+  const providers = [...document.querySelectorAll("button, a[href], [role=button]")].some((element) => visible(element) && /\b(continue|log in|sign in) with\b/i.test(element.textContent ?? ""));
+  if (asks && (field || providers)) return SIGN_IN;
+  // Chat and TV apps show a code for the phone to scan instead of a form.
+  const scan = /\bscan\b.{0,60}\b(log|sign)[ -]?in\b|\b(log|sign)[ -]?in\b.{0,60}\bscan\b|\bscan\b.{0,30}\bqr\b/i.test(words.replace(/\s+/g, " "));
+  const code = scan && [...document.querySelectorAll("canvas, svg, img")].some((element) => { const { width, height } = element.getBoundingClientRect(); return width >= 100 && Math.abs(width - height) < 12 && visible(element); });
+  return code ? SIGN_IN : undefined;
+}
+
 export function readPageProblems(): PageProblems {
   const visibleErrors: PageProblems["visibleErrors"] = [];
   const reported: Element[] = [];
@@ -82,5 +108,6 @@ export function readPageProblems(): PageProblems {
   const overlay = overlayText();
   const body = document.body;
   const blank = !body || (squash(body.innerText, 10) === "" && !body.querySelector("img, canvas, svg, video, iframe, input, button"));
-  return { visibleErrors, ...(overlay === undefined ? {} : { overlay }), blank };
+  const signIn = asksToSignIn();
+  return { visibleErrors, ...(overlay === undefined ? {} : { overlay }), ...(signIn === undefined ? {} : { signIn }), blank };
 }

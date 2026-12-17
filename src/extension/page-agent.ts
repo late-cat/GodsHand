@@ -1,11 +1,12 @@
 import { isEditableElement, SemanticCollector, SemanticResolutionError } from "../observation/semantic.js";
 import { OperationDeadline } from "../deadline.js";
 import { findPianoKeys, pressedKeys } from "../observation/piano.js";
-import { editorText, insertContent, lostFormatting, offerEditor, prepareEditor, readText } from "../observation/write.js";
+import { editorText, insertContent, lostFormatting, offerEditor, prepareEditor, readText, searchText } from "../observation/write.js";
 import { inspectElement, readPerformance, readStorage } from "../observation/inspect.js";
 import { PopupWatch } from "../observation/popups.js";
 import { auditPage } from "../observation/audit.js";
-import { readPageProblems } from "../observation/problems.js";
+import { asksToSignIn, readPageProblems } from "../observation/problems.js";
+import { fetchHere } from "../observation/fetch.js";
 import type {
   ActionRequest,
   ActionResult,
@@ -247,10 +248,34 @@ function bringIntoView(element: Element): void {
   element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
 }
 
+/** Not when the click would land on a link inside the label, such as the terms next to "I agree". */
+function worksByLabel(element: Element, hit: Element): boolean {
+  if (!(element instanceof HTMLInputElement) || !element.labels) return false;
+  const label = [...element.labels].find((candidate) => candidate.contains(hit));
+  const inside = hit.closest("a[href], button, input, select, textarea, [role=button], [role=link]");
+  return label !== undefined && (inside === null || !label.contains(inside));
+}
+
+/** Where to click: the control itself, or its label when the control is hidden behind or beside it. */
+function clickPoint(element: Element): NativePoint | undefined {
+  const own = nativePointForElement(element);
+  if (hitTestMatches(element, own.local.x, own.local.y)) return own;
+  if (!(element instanceof HTMLInputElement) || !["radio", "checkbox"].includes(element.type)) return undefined;
+  for (const label of element.labels ?? []) {
+    const { width, height } = label.getBoundingClientRect();
+    if (width === 0 || height === 0) continue;
+    const point = nativePointForElement(label);
+    if (hitTestMatches(element, point.local.x, point.local.y)) return point;
+  }
+  return undefined;
+}
+
 function hitTestMatches(element: Element, x: number, y: number): boolean {
   const hit = document.elementFromPoint(x, y);
   if (!hit) return false;
   if (hit === element || element.contains(hit)) return true;
+  // Styled radio buttons and checkboxes sit under their own label, and a click on it works them.
+  if (worksByLabel(element, hit)) return true;
   let root = element.getRootNode();
   while (root instanceof ShadowRoot) {
     if (root.host === hit || root.host.contains(hit)) return true;
@@ -518,8 +543,28 @@ class PageAgentRuntime {
       }
       case "audit":
         return { silent: await auditPage() };
-      case "page_text":
-        return asRecord(await readText());
+      case "page_text": {
+        const { find, tail } = isRecord(request.payload) ? request.payload : {};
+        const wanted = { find: typeof find === "string" ? find : undefined, tail: typeof tail === "number" ? tail : undefined };
+        const signIn = asksToSignIn();
+        return asRecord({ ...wanted.find === undefined && wanted.tail === undefined ? await readText() : await searchText(wanted), ...(signIn === undefined ? {} : { signIn }) });
+      }
+      case "page_fetch": {
+        if (!isRecord(request.payload) || typeof request.payload.url !== "string") throw new AgentInputError("INVALID_INPUT", "url is required");
+        const { url, find, tail } = request.payload;
+        const stop = AbortSignal.timeout(Math.max(1_000, (request.deadlineAt ?? Date.now() + 20_000) - Date.now() - 500));
+        try { return await fetchHere(url, { find: typeof find === "string" ? find : undefined, tail: typeof tail === "number" ? tail : undefined }, stop); }
+        catch (error) {
+          if (stop.aborted) throw new AgentInputError("FETCH_TIMED_OUT", "The server did not answer in time");
+          const { code, message } = error as Error & { code?: unknown };
+          throw new AgentInputError(typeof code === "string" ? code : "FETCH_FAILED", message.slice(0, 250));
+        }
+      }
+      case "has_text": {
+        const wanted = isRecord(request.payload) ? String(request.payload.text ?? "").replace(/\s+/g, " ").trim().toLowerCase() : "";
+        const says = (value: string): boolean => value.replace(/\s+/g, " ").toLowerCase().includes(wanted);
+        return { shown: wanted !== "" && (says(document.body?.innerText ?? "") || [...document.querySelectorAll("input")].some((input) => !["password", "hidden"].includes(input.type) && input.offsetParent !== null && says(input.value))) };
+      }
       case "nearby": {
         // How far up the page one must go from each control to meet the given words:
         // the control in the right card is always closer than the same one in another card.
@@ -688,9 +733,8 @@ class PageAgentRuntime {
       resolved.element.focus({ preventScroll: true });
     }
     await settleDom();
-    const point = nativePointForElement(resolved.element);
-    const hitTest = hitTestMatches(resolved.element, point.local.x, point.local.y);
-    if (!hitTest) {
+    const point = clickPoint(resolved.element);
+    if (!point) {
       throw new AgentInputError("TARGET_OCCLUDED", "target is not the hit-tested element at its click point");
     }
     this.collector.markDirty();

@@ -44,7 +44,19 @@ const SOCKET_CLOSE_GRACE_MS = 100;
 const MAX_EXPIRED_REQUESTS_PER_CONNECTION = 256;
 const EXPIRED_REQUEST_RETENTION_MS = 60_000;
 const HEARTBEAT_STALE_AFTER_MS = 60_000;
-const NEWER_METHODS: Partial<Record<BridgeMethod, string>> = { write_page: "page.write", play_tune: "page.play" };
+const NEWER_METHODS: Partial<Record<BridgeMethod, string>> = { write_page: "page.write", play_tune: "page.play", fetch_page: "page.fetch" };
+
+/** What the extension must support for this request. Versions before 0.3.5 drop the connection when they meet something unknown. */
+export function neededCapabilities(method: BridgeMethod, payload: unknown): string[] {
+  const asked = payload as { within?: unknown; include?: unknown; find?: unknown; tail?: unknown; action?: unknown; text?: unknown; url?: unknown; gone?: unknown; duration?: unknown };
+  return [
+    NEWER_METHODS[method],
+    asked.within !== undefined && "page.within",
+    method === "debug_read" && Array.isArray(asked.include) && asked.include.includes("caught") && "debug.caught",
+    method === "read_page" && (asked.find !== undefined || asked.tail !== undefined) && "page.find",
+    method === "computer" && (asked.gone !== undefined || (asked.action === "wait" && (asked.text !== undefined || asked.url !== undefined)) || Number(asked.duration ?? 0) > 30) && "page.wait",
+  ].filter((name): name is string => typeof name === "string");
+}
 const MAX_DIAGNOSTIC_REASON_LENGTH = 256;
 
 const STDERR_LOGGER: Pick<Console, "info" | "warn"> = {
@@ -113,7 +125,12 @@ export interface BridgeHealth {
   lastErrorCode: string | null;
   lastErrorReason: string | null;
   version?: string;
+  /** Which extension is running in Chrome right now. */
+  extensionVersion?: string;
 }
+
+/** Extensions before this version do not say which one they are. */
+export const UNSTATED_VERSION = "older than 0.3.5";
 
 /** Positive when `a` is newer. A missing version predates version checks. */
 export function compareVersions(a: string | undefined, b: string | undefined): number {
@@ -169,6 +186,7 @@ interface ClientConnection {
   clientId: string | null;
   sessionId: string | null;
   capabilities: readonly string[];
+  extensionVersion?: string | undefined;
   helloTimer: NodeJS.Timeout;
   closeTimer: NodeJS.Timeout | null;
   expiredRequests: Map<string, ExpiredRequest>;
@@ -567,6 +585,7 @@ export class BridgeServer {
       lastErrorCode: lastError?.code ?? null,
       lastErrorReason: lastError?.reason ?? null,
       ...(this.version === undefined ? {} : { version: this.version }),
+      ...(connected && connection.extensionVersion !== undefined ? { extensionVersion: connection.extensionVersion } : {}),
     };
   }
 
@@ -673,11 +692,8 @@ export class BridgeServer {
     }
     // The store updates the extension later than npm updates this server, and an
     // extension that meets an unknown request drops the connection.
-    const needed = NEWER_METHODS[method];
-    const missing = needed !== undefined && !connection.capabilities.includes(needed)
-      || (payload as { within?: unknown }).within !== undefined && !connection.capabilities.includes("page.within");
-    if (missing) {
-      throw new BridgeRequestError("EXTENSION_OUTDATED", "This needs a newer Gods Hand extension. Ask the user to update or reload it at chrome://extensions. Until then use page_computer and page_steps");
+    if (neededCapabilities(method, payload).some((name) => !connection.capabilities.includes(name))) {
+      throw new BridgeRequestError("EXTENSION_OUTDATED", `This needs a newer Gods Hand extension. The one running in Chrome is ${connection.extensionVersion ?? UNSTATED_VERSION}. Ask the user to reload it at chrome://extensions. Until then use page_computer and page_steps`);
     }
     const traceId = randomUUID();
     return this.sendRequest(connection, createRequest(method, payload, undefined, traceId));
@@ -978,6 +994,7 @@ export class BridgeServer {
       connection.clientId = connection.originId;
       connection.sessionId = randomUUID();
       connection.capabilities = request.payload.capabilities;
+      connection.extensionVersion = request.payload.version ?? UNSTATED_VERSION;
       this.activeConnection = connection;
       if (this.connectedAt !== null) this.reconnectCount += 1;
       this.connectedAt = diagnosticTimestamp();

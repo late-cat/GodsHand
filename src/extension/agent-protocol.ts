@@ -9,7 +9,7 @@ import type {
 } from "../observation/types.js";
 
 export type AgentMethod = "observe" | "find" | "scroll" | "drag_prepare" | "act_prepare" | "act_logical" | "act_verify" | "wait"
-  | "media_state" | "media_control" | "page_problems" | "page_text" | "nearby" | "link_at" | "opened" | "audit" | "scroll_spot" | "scroll_outcome" | "piano_keys" | "piano_pressed" | "write_offer" | "write_prepare" | "write_insert" | "write_read" | "page_facts" | "element_inspect" | "find_text" | "focus_info" | "frame_offset";
+  | "media_state" | "media_control" | "page_problems" | "page_text" | "page_fetch" | "has_text" | "nearby" | "link_at" | "opened" | "audit" | "scroll_spot" | "scroll_outcome" | "piano_keys" | "piano_pressed" | "write_offer" | "write_prepare" | "write_insert" | "write_read" | "page_facts" | "element_inspect" | "find_text" | "focus_info" | "frame_offset";
 
 export interface AgentRequest {
   type: "request";

@@ -50,6 +50,23 @@ export function redactSecrets(value: string): string {
   return result.replace(/("(?:[^"\\]*(?:password|passcode|secret|token|api_?key|authorization|credential)[^"\\]*)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi, '$1"[redacted]"');
 }
 
+const PLAIN_NAME = "[\\w.-]*(?:passw(?:or)?d|passcode|pwd|secret|token|api_?key|access_?key|account_?key|private_?key|credential)[\\w.-]*";
+const PLAIN_ASSIGNMENT = new RegExp(`(\\b${PLAIN_NAME}["']?\\s*=\\s*)("[^"\\n]*"|'[^'\\n]*'|[^\\s&;,"']+)`, "gi");
+const PLAIN_YAML = new RegExp(`^([ \\t]*(?:- )?["']?${PLAIN_NAME}["']?:[ \\t]+)(\\S.*)$`, "gim");
+const PLAIN_JSON = new RegExp(`("${PLAIN_NAME}"\\s*:\\s*)"(?:[^"\\\\]|\\\\.)*"`, "gi");
+const NOT_A_SECRET = /^["']?(undefined|null|none|true|false|\[redacted\]|)["']?,?$/i;
+
+/** For logs and settings files, which hold secrets as NAME=value, name: value or inside an address. */
+export function redactPlainSecrets(value: string): string {
+  const hide = (whole: string, name: string, secret: string): string => (NOT_A_SECRET.test(secret) ? whole : `${name}[redacted]`);
+  return redactSecrets(value)
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, "[redacted private key]")
+    .replace(/(\b[a-z][\w+.-]*:\/\/[^\s:/@]*:)[^\s/]+(?=@)/gi, "$1[redacted]")
+    .replace(PLAIN_JSON, '$1"[redacted]"')
+    .replace(PLAIN_ASSIGNMENT, hide)
+    .replace(PLAIN_YAML, hide);
+}
+
 export function redactUrl(value: string): string {
   try {
     const url = new URL(value);

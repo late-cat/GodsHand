@@ -25,6 +25,7 @@ export interface ComputerHost {
   /** Tabs opened by the action that just ran, now usable. */
   openedTabs(tabId: number, since: number): Promise<{ usable: number[]; ignored: string[] }>;
   /** Remembers where the link under a click leads, to tell its page from a pop-up. */
+  waitFor(tabId: number, request: ComputerRequest, context: RequestContext): Promise<Record<string, unknown>>;
   noteLink(tabId: number, at: { x: number; y: number }, context: RequestContext): Promise<void>;
 }
 interface Frame { scale: number; width: number; height: number; pageWidth: number }
@@ -95,6 +96,8 @@ export class ComputerTool {
       return { status: "ok", action, tabId, coordinate: at ? [Math.round(at.x * scale), Math.round(at.y * scale)] : null };
     }
     if (action === "wait") {
+      if (request.text !== undefined || request.url !== undefined) return this.finish(tabId, request, await this.host.waitFor(tabId, request, context), true, context);
+      if (request.gone) fail("INVALID_INPUT", "gone needs text: the words that should disappear");
       await context.run("computer.wait", () => sleep((request.duration ?? 1) * 1_000));
       return this.finish(tabId, request, {}, true, context);
     }

@@ -138,6 +138,19 @@ describe("Phase 1 bridge", () => {
     expect(server.health().connected).toBe(false);
   });
 
+  it("names an old extension instead of sending it something it would hang up on", async () => {
+    const server = createServer();
+    const client = await openClient(server);
+    await pairClient(client);
+    const received: string[] = [];
+    client.on("message", (data) => received.push(data.toString("utf8")));
+    expect(server.health().extensionVersion).toBe("older than 0.3.5");
+    await expect(server.requestExtension("debug_read", { include: ["caught"] })).rejects.toMatchObject({ code: "EXTENSION_OUTDATED", message: expect.stringContaining("older than 0.3.5") as string });
+    expect(received).toEqual([]);
+    expect(server.health().connected).toBe(true);
+    client.close();
+  });
+
   it("rejects a client whose ID does not match its Origin", async () => {
     const server = createServer();
     const client = await openClient(server);

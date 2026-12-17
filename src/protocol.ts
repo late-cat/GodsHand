@@ -22,6 +22,8 @@ export interface HelloPayload {
   clientType: "extension";
   clientId: string;
   capabilities: string[];
+  /** Versions before 0.3.5 do not say. */
+  version?: string;
 }
 
 export interface PingPayload {
@@ -213,6 +215,7 @@ function readHelloPayload(value: unknown): HelloPayload {
     clientType: "extension",
     clientId: readString(value, "clientId", 128),
     capabilities: [...capabilitiesValue],
+    ...(typeof value.version === "string" && /^\d+(\.\d+){1,3}$/.test(value.version) ? { version: value.version } : {}),
   };
 }
 
@@ -435,6 +438,15 @@ export function parseBridgeMessage(text: string): BridgeMessage {
   if (parsed.kind === "request") return readRequest(parsed);
   if (parsed.kind === "response") return readResponse(parsed);
   throw new BridgeProtocolError("INVALID_MESSAGE", "bridge message kind is invalid");
+}
+
+/** Who to answer when a request itself cannot be read, as when a newer server sends something this version does not know. */
+export function unreadableRequest(text: string): Pick<BridgeRequest, "id" | "method"> | undefined {
+  try {
+    const value = JSON.parse(text) as unknown;
+    if (!isRecord(value) || value.kind !== "request" || typeof value.method !== "string" || value.method.length > 64) return undefined;
+    return { id: readString(value, "id", 128), method: value.method as BridgeMethod };
+  } catch { return undefined; }
 }
 
 export function encodeBridgeMessage(message: BridgeMessage): string {

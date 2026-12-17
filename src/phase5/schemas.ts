@@ -5,6 +5,11 @@ import { sequenceStartSchema, sequenceStatusSchema, sequenceCancelSchema, keyPre
 const tabId = z.number().int().positive().max(2_147_483_647).optional();
 const frameId = z.number().int().nonnegative().max(2_147_483_647).optional();
 const id = z.string().min(1).max(128);
+/** The same two ways to narrow a long text, wherever text is read. */
+const pick = {
+  find: z.string().min(1).max(200).optional().describe("Only the lines that contain these words, from the whole text and not just the visible part"),
+  tail: z.number().int().min(1).max(400).optional().describe("Only the last N lines, for logs. With find: the last N matches"),
+};
 const semanticSelector = z.object({
   query: z.string().min(1).max(8_000),
   role: z.string().min(1).max(64).optional(),
@@ -47,6 +52,12 @@ export const phase5Schemas = {
     query: z.string().max(256).optional(),
     limit: z.number().int().min(1).max(300).optional(),
     text: z.boolean().optional(),
+    ...pick,
+  }).strict(),
+  fetch_page: z.object({
+    tabId,
+    url: z.string().min(1).max(2_048).describe("Full address or path on the same site as the tab, e.g. /api/orders?limit=5"),
+    ...pick,
   }).strict(),
   target_select: z.object({ tabId: z.number().int().positive().max(2_147_483_647) }).strict(),
   action_status: z.object({ actionId: id, tabId }).strict(),

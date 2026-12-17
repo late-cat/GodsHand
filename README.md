@@ -140,12 +140,13 @@ The server listens only on your own computer and accepts only this extension. Re
 |---|---|
 | `page_debug` | Errors, failed requests with responses, and problems that raise no error. `waitMs` watches live |
 | `page_inspect` | Why a control misbehaves: what covers or disables it, its handlers, and its React, Vue or Svelte component |
-| `page_computer` | Screenshot, click, fill, type, keys, scroll, drag, play timed notes, open and close tabs, navigate, dialogs. Takes a visible name, a ref or a coordinate |
+| `page_computer` | Screenshot, click, fill, type, keys, scroll, drag, play timed notes, open and close tabs, navigate, dialogs, wait for words or an address. Takes a visible name, a ref or a coordinate |
 | `page_steps` | Up to 60 of those actions in one call. Stops at the first failure |
 | `page_explore` | Reads a feed or long page while scrolling, finds posts on a topic and puts the first on screen |
 | `page_write` | Writes formatted text into Google Docs and other web editors, or replaces what is there |
 | `page_play` | Finds an on-screen piano and plays a tune on it |
-| `page_read` | The page's text and controls, in a compact form |
+| `page_read` | The page's text and controls, in a compact form. `find` returns only the lines with certain words, `tail` the end of a log |
+| `page_fetch` | Reads an API answer, a log or another page of the same site with your sign-in, without leaving the page |
 | `page_reload` | Reloads with error capture already running |
 | `page_tabs_list`, `page_target_select` | Find an open tab and switch to it |
 | `computer_volume` | Reads or sets the volume |

@@ -10,7 +10,7 @@ const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Conte
 const PORT = "18766";
 const work = await mkdtemp(join(tmpdir(), "gods-hand-update-"));
 const home = join(work, "home");
-const env = { PATH: process.env.PATH, HOME: home, GODS_HAND_BRIDGE_PORT: PORT };
+const env = { PATH: process.env.PATH, HOME: home, GODS_HAND_BRIDGE_PORT: PORT , GODS_HAND_OPEN_CHROME: "0"};
 const children = [];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
