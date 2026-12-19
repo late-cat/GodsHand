@@ -27,6 +27,10 @@ export interface ComputerHost {
   /** Remembers where the link under a click leads, to tell its page from a pop-up. */
   /** Shows the user where the agent is working. Never worth waiting or failing for. */
   ghost(tabId: number, at: { x: number; y: number } | { hidden: boolean }, words: string, click: boolean): Promise<void>;
+  /** After a fill: whether the words arrived in a field, and what is in the way if not. */
+  filled(tabId: number, phase: "before" | "after", text: string, context: RequestContext): Promise<{ arrived: boolean; cursorIn: string; dialog?: string }>;
+  /** True when the last action left for another page, once that page is there. */
+  arrived(tabId: number, since: number): Promise<boolean>;
   waitFor(tabId: number, request: ComputerRequest, context: RequestContext): Promise<Record<string, unknown>>;
   noteLink(tabId: number, at: { x: number; y: number }, context: RequestContext): Promise<void>;
 }
@@ -173,8 +177,17 @@ export class ComputerTool {
       case "fill": {
         const at = point();
         void this.host.ghost(tabId, at, this.saying(request), true);
+        const text = request.text ?? fail("INVALID_INPUT", "fill needs text");
         await controller.clickAt(tabId, at.x, at.y, { ...options, button: "left", count: 1 });
-        await controller.replaceText(tabId, request.text ?? fail("INVALID_INPUT", "fill needs text"), options);
+        // Something may have opened over the field. Typing then would go somewhere else, and saying "done" would be a guess.
+        const named = request.target ? `"${request.target.slice(0, 60)}"` : "the field";
+        const refuse = (check: { arrived: boolean; cursorIn: string; dialog?: string } | undefined, what: string): void => {
+          if (!check || check.arrived) return;
+          throw Object.assign(new Error(`${what}${check.dialog ? `: a dialog is open over the page, "${check.dialog}". Close it first, then fill again` : check.cursorIn ? `: the cursor is in "${check.cursorIn}"` : ""}`), { code: "FILL_NOT_APPLIED", inputMayHaveBeenDispatched: true });
+        };
+        refuse(await this.host.filled(tabId, "before", text, context).catch(() => undefined), `Nothing was typed, because the click did not land in ${named}`);
+        await controller.replaceText(tabId, text, options);
+        refuse(await this.host.filled(tabId, "after", text, context).catch(() => undefined), `The text did not arrive in ${named}, which is still empty`);
         return true;
       }
       case "mouse_move": { const at = point(); void this.host.ghost(tabId, at, "", false); await controller.mouseMove(tabId, at.x, at.y, options); return false; }
@@ -242,8 +255,12 @@ export class ComputerTool {
     // Some editors make the model spend a whole turn opening each picture, so one is
     // sent only where words cannot stand in for it: work by coordinate, and scrolling.
     const picture = request.screenshot ?? (showByDefault && (request.coordinate !== undefined || request.action === "scroll"));
-    if (!picture && request.screenshot === false && request.action !== "scroll") return result;
     const actedAt = this.acted.get(tabId) ?? Date.now() - 50;
+    if (!picture && request.screenshot === false && request.action !== "scroll") {
+      // Steps sent together: the next one must not land on a page that is on its way out.
+      if (/click$|^key$|^select$/.test(request.action)) await this.host.arrived(tabId, actedAt).catch(() => false);
+      return result;
+    }
     await sleep(SETTLE_MS);
     if (!this.host.dialog(tabId)) await this.host.quiet(tabId, actedAt, request.action === "scroll" ? 900 : undefined);
     const dialog = this.host.dialog(tabId);

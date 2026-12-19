@@ -3,6 +3,8 @@
  * passes on what only the page can see: its requests, errors and console warnings.
  * It changes nothing: every original function still does the work and returns its own result.
  */
+import { readJson, saysItFailed } from "../observation/soft-failure.js";
+
 const DONE = Symbol.for("gods-hand.recorder-hooks");
 const target = window as unknown as Record<symbol, boolean>;
 
@@ -28,6 +30,21 @@ if (!target[DONE]) {
     console[level] = function (this: unknown, ...args: unknown[]) { tell(level === "error" ? "error" : "warning", `console.${level}: ${args.map(words).join(" ")}`); return original.apply(this, args); };
   }
 
+  /** The beginning of an answer, from a copy. A long or endless one is let go after 20 KB. */
+  const start = async (copy: Response): Promise<string> => {
+    const reader = copy.body?.getReader();
+    if (!reader) return "";
+    const decoder = new TextDecoder();
+    let text = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return text + decoder.decode();
+        text += decoder.decode(value, { stream: true });
+        if (text.length > 20_000) { void reader.cancel(); return ""; }
+      }
+    } catch { return ""; }
+  };
   const fetched = window.fetch;
   window.fetch = function (this: unknown, ...args: Parameters<typeof fetch>) {
     const started = Date.now();
@@ -37,7 +54,12 @@ if (!target[DONE]) {
     const answer = fetched.apply(this as Window, args);
     answer.then(async (response) => {
       const line = `${name} answered ${response.status} after ${Date.now() - started}ms`;
-      if (response.ok || response.type === "opaque") { tell("answer", line); return; }
+      if (response.ok || response.type === "opaque") {
+        // "200 OK" with an answer that says it failed. Only small JSON answers are read, on a copy.
+        const said = /json/i.test(response.headers.get("content-type") ?? "") && Number(response.headers.get("content-length") ?? 0) < 20_000 ? saysItFailed(readJson(await start(response.clone()))) : undefined;
+        tell(said === undefined ? "answer" : "failed", said === undefined ? line : `${line}, but its answer says it failed: ${said}`);
+        return;
+      }
       const body = await response.clone().text().catch(() => "");
       tell("failed", `${line}${body ? `: ${body.replace(/\s+/g, " ").slice(0, 300)}` : ""}`);
     }, (error: unknown) => tell((error as { name?: string })?.name === "AbortError" ? "answer" : "failed", `${name} failed after ${Date.now() - started}ms: ${words(error).split(" at ")[0]}`)).catch(() => undefined);
@@ -54,7 +76,12 @@ if (!target[DONE]) {
     const name = names.get(this) ?? "request";
     const started = Date.now();
     tell("request", name);
-    this.addEventListener("loadend", () => tell(this.status >= 400 || this.status === 0 ? "failed" : "answer", this.status === 0 ? `${name} failed after ${Date.now() - started}ms` : `${name} answered ${this.status} after ${Date.now() - started}ms`));
+    this.addEventListener("loadend", () => {
+      const line = this.status === 0 ? `${name} failed after ${Date.now() - started}ms` : `${name} answered ${this.status} after ${Date.now() - started}ms`;
+      let said: string | undefined;
+      try { if (this.status >= 200 && this.status < 300) said = saysItFailed(this.responseType === "json" ? this.response : this.responseType === "" || this.responseType === "text" ? readJson(this.responseText) : undefined); } catch { /* Not readable as text. */ }
+      tell(this.status >= 400 || this.status === 0 || said !== undefined ? "failed" : "answer", said === undefined ? line : `${line}, but its answer says it failed: ${said}`);
+    });
     return send.call(this, body);
   };
   for (const method of ["pushState", "replaceState"] as const) {

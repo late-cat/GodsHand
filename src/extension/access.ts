@@ -4,15 +4,15 @@ import { readSettings } from "./settings.js";
  * Where agents may work. "all": every website while the main switch is on.
  * "chosen": only tabs the user switches on one by one.
  */
-export interface Access { mode: "all" | "chosen"; on: boolean; blocked: readonly string[] }
+export interface Access { mode: "all" | "chosen"; on: boolean; blocked: readonly string[]; own: readonly string[] }
 export type Denial = "SWITCHED_OFF" | "SITE_BLOCKED";
 
-export const access: Access = { mode: "all", on: false, blocked: [] };
+export const access: Access = { mode: "all", on: false, blocked: [], own: [] };
 
 /** Read before every request, so a switch the user just flipped is never out of date. */
 export async function loadAccess(): Promise<Access> {
-  const { access: mode, on, blockedSites } = await readSettings();
-  return Object.assign(access, { mode: mode === "chosen" ? "chosen" : "all", on: on === true, blocked: Array.isArray(blockedSites) ? blockedSites : [] });
+  const { access: mode, on, blockedSites, ownSites } = await readSettings();
+  return Object.assign(access, { mode: mode === "chosen" ? "chosen" : "all", on: on === true, blocked: Array.isArray(blockedSites) ? blockedSites : [], own: Array.isArray(ownSites) ? ownSites : [] });
 }
 
 /** The name a site is blocked by. Its subdomains are blocked with it. */
@@ -26,6 +26,11 @@ export function siteName(url: string | null | undefined): string {
 export function isBlocked(url: string | null | undefined, sites = access.blocked): boolean {
   const name = siteName(url);
   return name !== "" && sites.some((site) => name === site || name.endsWith(`.${site}`));
+}
+
+/** A site the user listed as their own, or anything under it. A blocked site is never treated as one. */
+export function isOwnSite(url: string | null | undefined): boolean {
+  return isBlocked(url, access.own) && !isBlocked(url);
 }
 
 /** Why nothing may happen on this address, whatever was allowed before. */

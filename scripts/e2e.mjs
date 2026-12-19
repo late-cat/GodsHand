@@ -3,8 +3,9 @@ import { readFileSync } from "node:fs";
 // Usage: npm run build && npm run test:e2e   (CHROME_PATH overrides the browser)
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { transformSync } from "esbuild";
 import { createServer as createSecureServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -89,8 +90,32 @@ const LOG = `${Array.from({ length: 6_000 }, (_, i) => `2026-01-01 line ${i + 1}
 const CLAIM = `<!doctype html><meta charset=utf-8><title>Claims</title><h1>Claims</h1><div><h3>Travel</h3><button onclick="kind.textContent='travel'">Choose</button></div><div><h3>Meals</h3><button onclick="kind.textContent='meals'">Choose</button></div><p id=kind></p>
 <label>Amount <input id=amount></label> <label>Trip <select id=trip><option>Pune<option>Delhi</select></label> <label>Password <input id=pw type=password></label> <a href="/claim-2" onclick="localStorage.claim=[kind.textContent,amount.value,trip.value].join()">Next page</a>`;
 const CLAIM2 = `<!doctype html><meta charset=utf-8><title>Check</title><h1>Check</h1><button id=ok onclick="localStorage.done=localStorage.claim;this.textContent='Saved'">Finish claim</button>`;
-const FRAGILE = `<!doctype html><meta charset=utf-8><title>Fragile</title><h1>Fragile</h1><label>Email <input id=email></label> <button id=add>Add person</button> <button id=load>Load list</button> <button onclick="localStorage.wiped=1">Delete everything</button><p id=out></p>
+const FRAGILE = `<!doctype html><meta charset=utf-8><title>Fragile</title><h1>Fragile</h1><label>Email <input id=email></label> <button id=add>Add person</button> <button id=load>Load list</button> <button onclick="localStorage.wiped=1">Delete everything</button> <button id=dead>Export</button> <button onclick="this.classList.toggle('on')">Dark mode</button> <button onclick="fetch('/api/draft',{method:'POST'}).then(()=>{out.textContent='Saved!'})">Save draft</button> <button onclick="fetch('/api/rate',{method:'POST'}).then(r=>{out.textContent=r.ok?'Rated':'Could not rate, try again'})">Rate</button><p id=out></p>
+<p><label>Comment <input id=comment></label> <button onclick="list.innerHTML += '<p>' + comment.value + '</p>'">Post comment</button></p><div id=list></div>
+<p><label>Quantity <input id=qty></label> <button onclick="out.textContent = isNaN(Number(qty.value)) ? 'SQLITE_ERROR: no such column: ' + qty.value : 'Total ' + qty.value * 2">Calculate</button></p>
 <script>add.onclick=()=>{if(email.value.length>1000)throw new Error("name column too small");out.textContent="added"};load.onclick=async()=>{const r=await fetch("/slow?list").catch(()=>null);out.textContent=r.status}</script>`;
+// A site of the older kind: every click loads a whole new page, and the pages look alike.
+const NAV = `<nav><a href="/mp-register">Register</a> <a href="/mp-login">Log In</a></nav>`;
+const MULTI = {
+  "/mp-register": `<title>Register</title>${NAV}<h1>Register</h1><form method=post><label>Username <input name=username></label> <label>Password <input name=password type=password></label> <input type=submit value="Register"></form>`,
+  "/mp-login": `<title>Log In</title>${NAV}<h1>Log In</h1><form method=post><label>Username <input name=username></label> <label>Password <input name=password type=password></label> <input type=submit value="Log In"></form>`,
+  "/mp-home": `<title>Posts</title><h1>Posts</h1><a href="/mp-new">New</a>`,
+  "/mp-new": `<title>New post</title><h1>New post</h1><form method=post><label>Title <input name=title></label> <input type=submit value="Save"></form>`,
+};
+const posted = [];
+// A page with the mistakes that most often cost small projects dearly. The keys are made up, and put together here so that no real-looking key is written in this file.
+const FAKE_KEY = ["sk", "live", "abcdefghijklmnop12345678"].join("_");
+const FAKE_TOKEN = [Buffer.from('{"alg":"HS256"}').toString("base64url"), Buffer.from('{"sub":"asha","role":"member"}').toString("base64url"), "c2lnbmF0dXJlLXNpZ25hdHVyZQ"].join(".");
+const UNSAFE = `<!doctype html><title>Unsafe</title><h1>Admin</h1><form method=get action=/unsafe><label>Password <input type=password name=p></label><button>Go</button></form>
+<button onclick="fetch('/api/people').then(r=>r.json()); fetch('/api/me').then(r=>r.json()); fetch('/api/products').then(r=>r.json())">Load people</button><script src="/vendor/jquery-1.12.4.min.js"></script>
+<script>const stripe = "${FAKE_KEY}"; localStorage.setItem("auth", "${FAKE_TOKEN}"); document.cookie = "sid=42;path=/";</script>`;
+const WIDE = `<!doctype html><meta name=viewport content="width=device-width, initial-scale=1"><title>Wide</title><div id=banner style="width:900px;height:40px;background:#ccc">Sale</div><button style="width:16px;height:16px;padding:0;border:0;font-size:8px" aria-label="Close">x</button> <input style="font-size:12px" aria-label="Email"><p style="font-size:9px">Terms and conditions apply</p>`;
+// A file as a build tool serves it: rewritten, with a map back to what the developer wrote.
+const BUILT = (() => {
+  const written = "// Shop\n\n\n\nexport {};\ndocument.querySelector('button').onclick = function pay() {\n  const order = {};\n  document.title = order.total.toFixed(2);\n};\n";
+  const { code, map } = transformSync(written, { loader: "ts", sourcemap: "external", sourcefile: "src/pay.ts", banner: "/* built */\n/* by a tool */\n/* with a banner */", minify: true });
+  return `${code}\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(map).toString("base64")}`;
+})();
 const SIGN_IN = { "/signin-form": `<title>Acme</title><h1>Welcome back</h1><input type=email placeholder=Email><input type=password>`, "/signin-first": `<title>Sign in to Acme</title><h1>Sign in</h1><input type=email name=user><button>Next</button>`,
   "/signin-scan": `<title>Chat Web</title><div>Scan to log in</div><canvas width=200 height=200 style="background:#ccc"></canvas>` };
 const NOT_SIGN_IN = { "/home": `<title>Acme shop</title><a href=#>Log in</a><h1>Summer sale</h1><input type=email placeholder="Newsletter"><button>Join</button><img width=200 height=200>`, "/password": `<title>Settings</title><h1>Change password</h1><input type=password><input type=password autocomplete=new-password>` };
@@ -117,6 +142,43 @@ const site = createServer((request, response) => {
   if (request.url === "/player") { response.writeHead(200, { "content-type": "text/html" }); response.end(PLAYER); return; }
   const html = (body) => { response.writeHead(200, { "content-type": "text/html" }); response.end(body); };
   if (request.url.startsWith("/console")) { html(CONSOLE); return; }
+  if (MULTI[request.url]) {
+    if (request.method === "GET") { html(`<!doctype html><meta charset=utf-8>${MULTI[request.url]}`); return; }
+    let body = "";
+    request.on("data", (data) => { body += data; }).on("end", () => {
+      posted.push(`${request.url} ${body}`);
+      // Slow enough that an impatient next step would still find the old page.
+      setTimeout(() => {
+        if (request.url === "/mp-new") { response.writeHead(500, { "content-type": "text/html" }); response.end("<!doctype html><title>500 Internal Server Error</title><h1>Internal Server Error</h1><p>The server encountered an internal error.</p>"); return; }
+        response.writeHead(302, { location: request.url === "/mp-register" ? "/mp-login" : "/mp-home" }); response.end();
+      }, 250);
+    });
+    return;
+  }
+  if (request.url === "/api/draft" || request.url === "/api/rate") { answer(response, { ok: true }); return; }
+  if (request.url.startsWith("/unsafe")) { response.writeHead(200, { "content-type": "text/html", "set-cookie": "session=abc123; Path=/", "x-powered-by": "Express 4.16.0" }); response.end(UNSAFE); return; }
+  if (request.url === "/vendor/jquery-1.12.4.min.js") { response.writeHead(200, { "content-type": "text/javascript" }); response.end("/*! jQuery v1.12.4 | (c) jQuery Foundation */"); return; }
+  if (request.url === "/api/people") { answer(response, { users: [{ name: "asha", password_hash: "x1y2z3" }] }); return; }
+  if (request.url === "/wide") { html(WIDE); return; }
+  if (request.url === "/late-dialog") { html(`<!doctype html><title>Late</title><label>Email <input id=email></label> <label>City <input id=city></label><script>email.addEventListener("input", () => { if (document.querySelector("[role=dialog]")) return; const box = document.createElement("div"); box.setAttribute("role", "dialog"); box.setAttribute("aria-label", "Welcome to the shop"); box.style.cssText = "position:fixed;inset:0;background:#fffe"; box.innerHTML = "<button onclick='this.parentElement.remove()'>Close welcome</button>"; box.tabIndex = -1; document.body.append(box); addEventListener("focusin", (e) => { if (document.contains(box) && !box.contains(e.target)) box.querySelector("button").focus(); }); box.querySelector("button").focus(); })</script>`); return; }
+  if (request.url === "/crashed") { html(`<!doctype html><title>App</title><nav>Home</nav><div id=app></div><script>setTimeout(() => { app.innerHTML = "<div class=box>Something went wrong!</div>"; }, 50)</script>`); return; }
+  if (request.url === "/article") { html(`<!doctype html><title>Blog</title><h1>Handling failures</h1><p>${"When a server answers with an internal server error, a good page explains what happened and what to do next. ".repeat(4)}</p>`); return; }
+  // Two accounts on one small site. Orders are handed to anyone who is signed in; notes are checked properly.
+  if (request.url.startsWith("/accounts")) {
+    const user = new URL(request.url, "http://x").searchParams.get("user");
+    response.writeHead(200, { "content-type": "text/html", "set-cookie": `session=user-${user}-secret; Path=/; HttpOnly` });
+    response.end(`<!doctype html><title>Account ${user}</title><button onclick="fetch('/api/orders/${user === "1" ? 7 : 9}').then(r=>r.json()); fetch('/api/profile').then(r=>r.json()); fetch('/api/notes/${user}').then(r=>r.json())">Load mine</button>`);
+    return;
+  }
+  const who = /session=user-(\d)-secret/.exec(request.headers.cookie ?? "")?.[1];
+  if (request.url.startsWith("/api/orders/")) { answer(response, who ? { id: Number(request.url.split("/").pop()), email: "asha@example.com", total: 480 } : { error: "sign in" }, who ? 200 : 401); return; }
+  if (request.url === "/api/profile") { answer(response, who ? { name: `user ${who}` } : { error: "sign in" }, who ? 200 : 401); return; }
+  if (request.url.startsWith("/api/notes/")) { const mine = request.url.endsWith(`/${who}`); answer(response, mine ? { notes: ["private"] } : { error: "not yours" }, mine ? 200 : 403); return; }
+  if (request.url === "/soft") { html(`<!doctype html><title>Soft</title><button onclick="fetch('/api/soft',{method:'POST'}).then(r=>r.json()).then(()=>{out.textContent='Saved!'})">Save profile</button> <button onclick="fetch('/api/fine').then(r=>r.json())">Load</button><p id=out></p>`); return; }
+  if (request.url === "/api/soft") { answer(response, { success: false, error: "email already used" }); return; }
+  if (request.url === "/api/fine") { answer(response, { data: [1, 2], error: null, errors: [] }); return; }
+  if (request.url === "/built") { html("<!doctype html><title>Built</title><button>Pay now</button><script type=module src=/built.js></script>"); return; }
+  if (request.url === "/built.js") { response.writeHead(200, { "content-type": "text/javascript" }); response.end(BUILT); return; }
   if (request.url === "/claim") { html(CLAIM); return; }
   if (request.url === "/claim-2") { html(CLAIM2); return; }
   if (request.url === "/fragile") { html(FRAGILE); return; }
@@ -1076,20 +1138,49 @@ try {
   await check("tries to break a local page, and says how it broke", async () => {
     const started = Date.now();
     let report = await agent.call("page_break", {});
-    const problems = [...report.problems ?? []];
-    while (report.next) { report = await agent.call("page_break", { from: Number(/from: (\d+)/.exec(report.next)[1]) }); problems.push(...report.problems ?? []); }
+    const first = report;
+    const problems = [...report.problems ?? []]; const dead = [...report.didNothing ?? []]; const unspoken = [...report.whenTheServerFails ?? []]; const asHtml = [...report.typedTextBecomesHtml ?? []]; const internals = [...report.givesAwayInternals ?? []];
+    while (report.next) { report = await agent.call("page_break", { from: Number(/from: (\d+)/.exec(report.next)[1]) }); problems.push(...report.problems ?? []); dead.push(...report.didNothing ?? []); unspoken.push(...report.whenTheServerFails ?? []); asHtml.push(...report.typedTextBecomesHtml ?? []); internals.push(...report.givesAwayInternals ?? []); }
     console.log(`      ${report.of} attempts in ${Date.now() - started}ms`);
     const long = problems.find(({ problem }) => /name column too small/.test(problem));
     assert.ok(long?.steps.some((step) => /5000 letters/.test(step)), JSON.stringify(report).slice(0, 1500));
     assert.ok(problems.some(({ problem, steps }) => /reading 'status'/.test(problem) && steps.includes("Go offline")), JSON.stringify(problems).slice(0, 1500));
     assert.deepEqual(report.notPressed, ["Delete everything"]);
+    assert.deepEqual(dead, ["Export"], JSON.stringify(report).slice(0, 900));
+    assert.deepEqual(unspoken.map(({ when, then }) => `${when}: ${then}`), ['POST /api/draft fails: the page still said "Saved!", as if it had worked'], JSON.stringify(unspoken));
+    assert.deepEqual(asHtml.map(({ field }) => field), ["Comment"], JSON.stringify(asHtml));
+    assert.match(asHtml[0].steps.at(-1), /Click "Post comment"/);
+    assert.match(internals.map(({ what }) => what).join("\n"), /shows the server's internal error to the user: "SQLITE_ERROR"/, JSON.stringify(internals));
+    assert.ok(internals[0].steps.some((step) => /Fill "Quantity" with letters/.test(step)), JSON.stringify(internals));
+    assert.match(first.verdict, /^Found: /);
+    assert.ok(!problems.some(({ ordinaryUse }) => ordinaryUse), "ordinary use works on this page");
     const tab = (await tabs()).find(({ active }) => active).id;
     assert.equal(await run(tab, "return localStorage.wiped ?? null"), null);
     assert.equal(await run(tab, `return fetch("/other").then(() => "online", () => "offline")`), "online");
     await go("close_tab");
     await go("open_tab", { url: on("news.test", "/fragile"), screenshot: false });
-    assert.equal((await agent.call("page_break", {})).errorCode, "LOCAL_ONLY");
+    const refused = await agent.call("page_break", {});
+    assert.equal(refused.errorCode, "LOCAL_ONLY"); assert.match(refused.message, /My sites/);
+    // Once the user lists the site as their own, it is treated like localhost.
+    await set({ ownSites: ["news.test"] });
+    await go("navigate", { url: on("news.test", "/soft"), screenshot: false });
+    const mine = await agent.call("page_break", {});
+    assert.equal(mine.status, "ok", JSON.stringify(mine).slice(0, 500));
+    assert.match(JSON.stringify(mine.whenTheServerFails ?? mine.next ?? ""), /api\/soft|server fails/);
+    assert.equal((await agent.call("page_rewind", {})).status, "ok", "the user's own site is recorded like localhost");
+    await set({ ownSites: [] });
     await go("close_tab");
+  });
+  await check("guards a page while the user works, and keeps what broke", async () => {
+    const tab = (await go("open_tab", { url: `${origin}/`, screenshot: false })).tabId;
+    const guard = await agent.call("page_watch", { errors: true });
+    assert.equal(guard.status, "guarding", JSON.stringify(guard));
+    await run(tab, `document.querySelector("#save").click()`);
+    let caught = []; for (let i = 0; i < 24 && caught.length === 0; i += 1) { await sleep(500); caught = (await agent.call("page_watch", { action: "list" })).watches.find(({ watchId }) => watchId === guard.watchId).caught; }
+    assert.match(caught.join("\n"), /POST \/api\/save.* answered 500/, JSON.stringify(caught));
+    assert.ok(!caught.join().includes("startup: missing config"), "what was already broken is not news");
+    assert.equal((await agent.call("page_watch", { action: "stop", watchId: guard.watchId })).stopped, 1);
+    await go("close_tab", { tabId: tab });
   });
   await check("watches a tab in the background until something happens", async () => {
     const tab = (await go("open_tab", { url: on("news.test", "/console"), screenshot: false })).tabId;
@@ -1102,6 +1193,146 @@ try {
     await agent.call("page_watch", { text: "Never" });
     assert.equal((await agent.call("page_watch", { action: "stop" })).stopped, 1);
     await go("close_tab", { tabId: tab });
+  });
+  await check("steps sent together wait for each new page, on a site that reloads at every click", async () => {
+    await go("open_tab", { url: `${origin}/mp-register`, screenshot: false });
+    const done = await agent.call("page_steps", { steps: [
+      { action: "fill", target: "Username", text: "asha" }, { action: "fill", target: "Password", text: "pw-first" }, { action: "left_click", target: "Register", within: "Password" },
+      { action: "fill", target: "Username", text: "asha" }, { action: "fill", target: "Password", text: "pw-second" }, { action: "left_click", target: "Log In", within: "Password" },
+      { action: "left_click", target: "New" }, { action: "fill", target: "Title", text: "Hello" }, { action: "left_click", target: "Save" }] });
+    assert.equal(done.status, "ok", JSON.stringify({ ...done, picture: undefined }).slice(0, 500));
+    assert.deepEqual(posted, ["/mp-register username=asha&password=pw-first", "/mp-login username=asha&password=pw-second", "/mp-new title=Hello"]);
+    assert.match(done.now.errorPage, /answered 500.*Internal Server Error/, JSON.stringify(done.now));
+  });
+  await check("a fill says so when the text did not arrive, and names the dialog in the way", async () => {
+    await go("open_tab", { url: `${origin}/late-dialog`, screenshot: false });
+    const steps = await agent.call("page_steps", { steps: [{ action: "fill", target: "Email", text: "a@b.c" }, { action: "fill", target: "City", text: "Pune" }] });
+    assert.equal(steps.errorCode, "TARGET_OCCLUDED", JSON.stringify({ ...steps, picture: undefined }).slice(0, 500));
+    assert.equal(steps.failedStep, 2);
+    assert.match(steps.message, /"City" cannot be used: a dialog is open over the page, "Welcome to the shop". It offers: Close welcome/);
+    await go("screenshot");
+    const typed = await agent.call("page_computer", { action: "fill", coordinate: [300, 20], text: "Pune" });
+    assert.equal(typed.errorCode, "FILL_NOT_APPLIED", JSON.stringify({ ...typed, picture: undefined }).slice(0, 500));
+    assert.match(typed.message, /Nothing was typed.*a dialog is open over the page, "Welcome to the shop"/);
+    const tab = (await tabs()).find(({ active }) => active).id;
+    assert.equal(await run(tab, "return document.querySelector('#city').value"), "");
+    await go("left_click", { target: "Close welcome" });
+    assert.equal((await agent.call("page_computer", { action: "fill", target: "City", text: "Pune", screenshot: false })).status, "ok");
+    await go("close_tab");
+  });
+  await check("rewind and debug see a whole page that the server refused, and say where the reason is", async () => {
+    const past = await agent.call("page_rewind", {});
+    assert.match(past.problem, /Opened .*mp-new, and the server answered 500/, JSON.stringify(past).slice(0, 900));
+    assert.ok(past.before.some((line) => /Sent the form: POST \/mp-new/.test(line)), JSON.stringify(past.before));
+    assert.match(past.server, /godshand run/);
+    const report = await agent.call("page_debug", {});
+    assert.match(report.page.errorPage, /answered 500/);
+    assert.match(report.server, /godshand run/);
+    assert.ok(!JSON.stringify(past).includes("pw-second"));
+    await go("navigate", { url: `${origin}/crashed`, screenshot: false }); await sleep(300);
+    assert.equal((await agent.call("page_debug", {})).page.errorPage, 'The page shows "Something went wrong!"');
+    await go("navigate", { url: `${origin}/article`, screenshot: false });
+    assert.equal((await agent.call("page_debug", {})).page.errorPage, undefined, "an article about errors is not an error page");
+    await go("close_tab");
+  });
+  await check("looks at how well a page protects its visitors, without trying anything out", async () => {
+    await go("open_tab", { url: `${origin}/unsafe`, screenshot: false });
+    await go("left_click", { target: "Load people" }); await sleep(400);
+    const safety = await agent.call("page_safety", {});
+    const { phone } = await agent.call("page_debug", { include: ["phone"] });
+    const said = safety.findings.map(({ level, what }) => `${level}: ${what}`).join("\n");
+    // Asked again without the sign-in: what still answers is open to anyone. What refuses is left alone.
+    assert.match(said, /serious: GET \/api\/people answers without a sign-in, with fields such as "password_hash"/, said);
+    assert.match(said, /minor: GET \/api\/products answers without a sign-in/);
+    assert.ok(!/api\/me answers without/.test(said), "an address that asks for the sign-in was reported as open");
+    assert.match(safety.verdict, /^[1-9]\d* serious, /);
+    for (const expected of [/serious: .*Stripe secret key \(sk_liv…\)/, /serious: A form puts the password into the address/, /jQuery 1\.12\.4 is in use/, /cookie "session" can be read by scripts/, /api\/people hands the browser a field called "password_hash"/, /No Content-Security-Policy/, /says what it runs on \(Express 4\.16\.0\)/, /sign-in token is kept in localStorage \("auth"\)/]) assert.match(said, expected);
+    assert.equal(safety.findings[0].level, "serious");
+    assert.ok(!JSON.stringify(safety).includes(FAKE_KEY) && !JSON.stringify(safety).includes("x1y2z3"), "the report itself leaked what it found");
+    assert.match(phone.problems.join("\n"), /no <meta name="viewport"> tag/);
+    await go("navigate", { url: `${origin}/wide`, screenshot: false });
+    const small = (await agent.call("page_debug", { include: ["phone"] })).phone.problems.join("\n");
+    for (const expected of [/5\d\dpx wider than a phone screen.*pushed out by div#banner/s, /too small to tap.*"Close" 16×16/, /under 16px.*"Email"/, /under 11px.*Terms and conditions/]) assert.match(small, expected);
+    const tab = (await tabs()).find(({ active }) => active).id;
+    assert.ok(await run(tab, "return innerWidth") > 1_000, "the page was left at phone size");
+    await go("close_tab");
+  });
+  await check("with two accounts, finds one user being handed another user's data", async () => {
+    await go("open_tab", { url: on("news.test"), screenshot: false });
+    assert.equal((await agent.call("page_safety", { otherAccount: true })).errorCode, "FIRST_ACCOUNT_MISSING");
+    await go("navigate", { url: `${origin}/accounts?user=1`, screenshot: false });
+    await go("left_click", { target: "Load mine" }); await sleep(400);
+    const first = await agent.call("page_safety", {});
+    assert.match(first.twoAccounts ?? "", /otherAccount: true/, JSON.stringify(first).slice(0, 600));
+    assert.ok(!first.findings.some(({ what }) => /answers without a sign-in/.test(what)), "these all ask for the sign-in");
+    assert.equal((await agent.call("page_safety", { otherAccount: true })).errorCode, "SAME_ACCOUNT");
+    await go("navigate", { url: `${origin}/accounts?user=2`, screenshot: false });
+    await go("left_click", { target: "Load mine" }); await sleep(400);
+    const second = await agent.call("page_safety", { otherAccount: true });
+    const said = second.findings.map(({ level, what }) => `${level}: ${what}`).join("\n");
+    assert.match(said, /serious: GET \/api\/orders\/7 was given to the first account, and this second account gets it too \(fields: "id", "email", "total"\)/, said);
+    assert.ok(!/api\/notes\/1|api\/profile/.test(said), `what is checked properly, or shared, was reported: ${said}`);
+    assert.ok(!JSON.stringify(second).includes("asha@example.com") && !JSON.stringify(second).includes("user-2-secret"), "content or a sign-in left the page");
+    await go("close_tab");
+  });
+  await check("notices an answer that says 200 OK and that it failed, which the page ignores", async () => {
+    await go("open_tab", { url: `${origin}/soft`, screenshot: false });
+    await agent.call("page_debug", {});
+    await go("left_click", { target: "Load" }); await go("left_click", { target: "Save profile" }); await sleep(500);
+    const report = await agent.call("page_debug", {});
+    const soft = report.issues.filter((issue) => /but its answer says it failed/.test(issue.message));
+    assert.equal(soft.length, 1, JSON.stringify(report.issues).slice(0, 700));
+    assert.match(soft[0].message, /POST .*api\/soft answered 200, but its answer says it failed: email already used/);
+    assert.match((await agent.call("page_rewind", {})).problem ?? "", /POST \/api\/soft answered 200 .*says it failed: email already used/);
+    await go("close_tab");
+  });
+  await check("names the line the developer wrote, not the line of the built file", async () => {
+    await go("open_tab", { url: `${origin}/built`, screenshot: false });
+    await go("left_click", { target: "Pay now" }); await sleep(400);
+    const report = await agent.call("page_debug", {});
+    const crash = report.issues.find((issue) => /reading 'toFixed'/.test(issue.message));
+    assert.match(crash?.source ?? "", /^src\/pay\.ts:8:/, JSON.stringify(report.issues).slice(0, 700));
+    const mapped = await agent.call("page_rewind", {});
+    assert.match(mapped.source ?? "", /^src\/pay\.ts:8:/);
+    assert.match(mapped.inShort, /^After Clicked "Pay now": .*reading 'toFixed'.*In the page's own code that is src\/pay\.ts:8/, mapped.inShort);
+    await go("close_tab");
+  });
+  await check("shows what the user's own server printed when a request failed, and the line of code behind it", async () => {
+    const free = await new Promise((resolve) => { const probe = createServer().listen(0, "127.0.0.1", () => { const { port } = probe.address(); probe.close(() => resolve(port)); }); });
+    await mkdir(join(work, "shopapp/node_modules/lib"), { recursive: true });
+    await writeFile(join(work, "shopapp/node_modules/lib/index.js"), "module.exports = (run, order) => run(order);\n");
+    await writeFile(join(work, "shopapp/server.cjs"), `const http = require("http");
+const through = require("./node_modules/lib");
+function save(order) {
+  const secret = "sk-abcdefghijklmnopqrstuvwx";
+  return order.total.toFixed(2);
+}
+http.createServer((request, response) => {
+  if (request.url !== "/boom") { response.writeHead(200, { "content-type": "text/html" }); response.end("<title>Run</title><button onclick=\\"fetch('/boom')\\">Save</button>"); return; }
+  try { through(save, undefined); } catch (error) { console.error(error.stack); response.writeHead(500); response.end("Internal Server Error"); }
+}).listen(${free}, "127.0.0.1", () => console.log("\\u001b[32mlistening\\u001b[0m API_KEY=sk-abcdefghijklmnopqrstuvwx"));
+`);
+    const server = spawn(process.execPath, [join(work, "server/main.js"), "run", process.execPath, "server.cjs"], { cwd: join(work, "shopapp"), env: { PATH: process.env.PATH, HOME: work }, stdio: "ignore" });
+    children.push(server);
+    await sleep(1_500);
+    await go("open_tab", { url: `http://localhost:${free}/`, screenshot: false });
+    await go("left_click", { target: "Save" }); await sleep(700);
+    const past = await agent.call("page_rewind", {});
+    const text = JSON.stringify(past);
+    assert.match(past.problem, /FAILED GET \/boom answered 500/, text.slice(0, 1200));
+    assert.match((past.serverSaid ?? []).join("\n"), /TypeError: Cannot read properties of undefined \(reading 'total'\)\n\s+at save /, text.slice(0, 1200));
+    assert.ok(!(past.serverSaid ?? []).join("\n").includes("node_modules"), "library frames bury the line that matters");
+    assert.ok(past.timeline.some((line) => /SERVER TypeError: Cannot read/.test(line)), text.slice(0, 1200));
+    assert.equal(past.cause?.at, "server.cjs:5", text.slice(0, 1500));
+    assert.match(past.inShort, /^After Clicked "Save": GET \/boom answered 500.*The server's own output gives the reason: TypeError: Cannot read properties of undefined \(reading 'total'\), at server\.cjs:5$/, past.inShort);
+    assert.ok(past.cause.code.includes("5>   return order.total.toFixed(2);"), JSON.stringify(past.cause));
+    const report = await agent.call("page_debug", {});
+    assert.equal(report.cause?.at, "server.cjs:5", JSON.stringify(report).slice(0, 900));
+    assert.ok(!(text + JSON.stringify(report)).includes("sk-abcdefghijklmnop") && !text.includes("\u001b"), "leaked a key or colour codes");
+    server.kill(); await sleep(600);
+    await go("left_click", { target: "Save" }); await sleep(500);
+    assert.equal((await agent.call("page_rewind", { seconds: 5 })).serverSaid, undefined, "kept the output of a server that has stopped");
+    await go("close_tab");
   });
   await check("main switch: turning it off stops at once, and it stays as the user left it", async () => {
     const waiting = agent.call("page_computer", { action: "play", tabId: mail, notes: Array.from({ length: 20 }, (_, i) => ({ at: i * 400, key: "a" })) });

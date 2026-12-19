@@ -7,6 +7,8 @@ export interface PageProblems {
   overlay?: string;
   /** Nothing is rendered: typical of a crash during startup. */
   blank: boolean;
+  /** The page itself is an error: the server refused it, or the app shows its crash screen. */
+  errorPage?: string;
   /** Set when nothing more can be done here until someone signs in. */
   signIn?: string;
 }
@@ -82,6 +84,36 @@ export function asksToSignIn(): string | undefined {
   return code ? SIGN_IN : undefined;
 }
 
+const CRASH_WORDS = /\b(something went wrong|unexpected (application )?error|application error|internal server error|an error (has )?occurred|bad gateway|service unavailable|gateway time-?out|this page (could not|can.t) be found|page not found|traceback \(most recent call last\)|whitelabel error page)\b|^cannot (get|post|put|delete) \/|^(404|500|502|503)\b/i;
+
+/** The status the server gave for this very page, where the browser tells. */
+export function pageStatus(): number | undefined {
+  const [entry] = performance.getEntriesByType("navigation") as Array<PerformanceNavigationTiming & { responseStatus?: number }>;
+  return entry?.responseStatus || undefined;
+}
+
+/** Crash screens are often a bare <div>, so this reads the words themselves, wherever they are. */
+function crashWords(): string | undefined {
+  if (!document.body) return undefined;
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let count = 0; walker.nextNode() && count < 4_000; count += 1) {
+    const words = walker.currentNode.textContent?.trim() ?? "";
+    const parent = walker.currentNode.parentElement;
+    if (words.length < 3 || words.length > 160 || !CRASH_WORDS.test(words) || !parent || parent.closest("script, style, noscript, template, textarea, [contenteditable=true]") || !visible(parent)) continue;
+    // In a long text these are words about errors; alone in their box they are the error.
+    if ((parent.textContent?.trim().length ?? 0) <= 200) return squash(words, 160);
+  }
+  return undefined;
+}
+
+/** An error page from the server, or the screen an app shows when a part of it crashed. */
+export function errorPage(): string | undefined {
+  const status = pageStatus();
+  const says = crashWords() ?? (CRASH_WORDS.test(document.title) ? squash(document.title, 160) : undefined);
+  if (status !== undefined && status >= 400) return `The server answered ${status} for this page${says ? `: "${says}"` : ""}`;
+  return says ? `The page shows "${says}"` : undefined;
+}
+
 export function readPageProblems(): PageProblems {
   const visibleErrors: PageProblems["visibleErrors"] = [];
   const reported: Element[] = [];
@@ -109,5 +141,6 @@ export function readPageProblems(): PageProblems {
   const body = document.body;
   const blank = !body || (squash(body.innerText, 10) === "" && !body.querySelector("img, canvas, svg, video, iframe, input, button"));
   const signIn = asksToSignIn();
-  return { visibleErrors, ...(overlay === undefined ? {} : { overlay }), ...(signIn === undefined ? {} : { signIn }), blank };
+  const broken = errorPage();
+  return { visibleErrors, ...(overlay === undefined ? {} : { overlay }), ...(broken === undefined ? {} : { errorPage: broken }), ...(signIn === undefined ? {} : { signIn }), blank };
 }

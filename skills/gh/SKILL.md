@@ -62,13 +62,19 @@ On pages with many similar items, such as YouTube, shops and lists, add `within`
 
 **Wait for something slow**, such as a build or an upload: `{"action": "wait", "text": "Deploy complete", "duration": 45}` ends as soon as those words appear. Add `"gone": true` to wait until they disappear. Do not guess seconds.
 
-If a result has `signIn`, ask the user to sign in on that tab, and go on when they have. If it says `TAB_CLOSED`, nothing was done: open the page again.
+If a result has `signIn`, ask the user to sign in on that tab, and go on when they have. If it says `TAB_CLOSED`, nothing was done: open the page again. If a fill says `FILL_NOT_APPLIED`, the text did not arrive: do what the message says, usually closing a dialog, then fill again.
 
-**Something just broke:** `page_rewind` with `{"seconds": 30}` before anything else. It tells what was clicked, requested and shown, and what broke. Then find the cause in the source code. Do not ask the user to do it again.
+**Something just broke:** `page_rewind` with `{"seconds": 30}` before anything else. It tells what was clicked, requested and shown, and what broke. Do not ask the user to do it again. If the answer has `cause`, that is the line to fix, with its code: open that file and fix it. If it has `source` and `code`, the fault is in the page's own code at that line. If it says the reason is on the server, read the server's terminal, and tell the user that starting it with `npx godshand run <their usual command>` shows it here next time.
+
+**"Is my site safe?":** `page_safety` with `{}` on their page, best while they are signed in and have used the page a little. Report the findings, most serious first, with the fix for each, and say what it could not check (`limits`). On their own site, follow with `page_break`, which also finds typed text that becomes HTML. If the answer has `twoAccounts`, offer the user that check: they sign in as a different user on the same tab and use the page a little, then you call `page_safety` with `{"otherAccount": true}`. It tells whether the second user is handed what the first one was given.
+
+**"How does it look on a phone?":** `page_debug` with `{"include": ["phone"]}`.
+
+**"Tell me when my page breaks":** `page_watch` with `{"errors": true}`. Later, `{"action": "list"}` shows what it caught.
 
 **"Make this bigger", "move this":** `page_inspect` with `{"pick": true}`, and tell the user to click what they mean. Then change it in the source file it names.
 
-**"Try to break my app":** `page_break` on their localhost page. Report each problem with its steps.
+**"Try to break my app":** `page_break` on their localhost page, or on a site they listed under My sites in the extension's settings. Report each problem with its steps, also `didNothing` (buttons that do nothing) and `whenTheServerFails` (saves that fail without telling the user).
 
 **"Tell me when ...":** `page_watch` with `{"text": "Deploy complete", "message": "Your deploy is done"}`. Then end your turn; the user gets a notification.
 

@@ -66,6 +66,8 @@ function toBounds(rect: DOMRect): ViewportBounds {
  * Text as it looks on screen: "Quality" and "720p" in two columns are two words,
  * though nothing in the page's source separates them.
  */
+const ICON_FONT = 'mat-icon, .mat-icon, [class*="material-icons"], [class*="material-symbols"]';
+
 export function separateWords(element: Element): string {
   // Reading styles is slow, and long text reads well enough without it.
   if (!element.childElementCount || element.getElementsByTagName("*").length > 40) return element.textContent ?? "";
@@ -73,6 +75,8 @@ export function separateWords(element: Element): string {
   for (const node of element.childNodes) {
     if (node.nodeType === Node.TEXT_NODE) text += node.textContent;
     if (node.nodeType !== Node.ELEMENT_NODE || ["SCRIPT", "STYLE", "NOSCRIPT"].includes((node as Element).tagName)) continue;
+    // Icon fonts draw a picture from a word such as "school" or "shopping_cart"; nobody reads that word.
+    if ((node as Element).matches(ICON_FONT)) continue;
     const { display } = getComputedStyle(node as Element);
     text += ["inline", "contents"].includes(display) ? separateWords(node as Element) : ` ${separateWords(node as Element)} `;
   }

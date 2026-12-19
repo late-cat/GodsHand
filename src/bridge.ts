@@ -48,12 +48,17 @@ const NEWER_METHODS: Partial<Record<BridgeMethod, string>> = { write_page: "page
 
 /** What the extension must support for this request. Versions before 0.3.5 drop the connection when they meet something unknown. */
 export function neededCapabilities(method: BridgeMethod, payload: unknown): string[] {
-  const asked = payload as { within?: unknown; include?: unknown; find?: unknown; tail?: unknown; action?: unknown; text?: unknown; url?: unknown; gone?: unknown; duration?: unknown; pick?: unknown };
+  const asked = payload as { within?: unknown; include?: unknown; find?: unknown; tail?: unknown; action?: unknown; text?: unknown; url?: unknown; gone?: unknown; duration?: unknown; pick?: unknown; fail?: unknown; problems?: unknown; givenToAnother?: unknown };
   return [
     NEWER_METHODS[method],
     asked.within !== undefined && "page.within",
     method === "page_inspect" && asked.pick !== undefined && "page.pick",
+    method === "network" && asked.fail !== undefined && "page.fail",
+    method === "peek" && asked.problems !== undefined && "page.guard",
+    method === "debug_read" && asked.givenToAnother !== undefined && "debug.accounts",
     method === "debug_read" && Array.isArray(asked.include) && asked.include.includes("caught") && "debug.caught",
+    method === "debug_read" && Array.isArray(asked.include) && asked.include.includes("safety") && "debug.safety",
+    method === "debug_read" && Array.isArray(asked.include) && asked.include.includes("phone") && "debug.phone",
     method === "read_page" && (asked.find !== undefined || asked.tail !== undefined) && "page.find",
     method === "computer" && (asked.gone !== undefined || (asked.action === "wait" && (asked.text !== undefined || asked.url !== undefined)) || Number(asked.duration ?? 0) > 30) && "page.wait",
   ].filter((name): name is string => typeof name === "string");

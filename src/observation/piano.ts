@@ -1,7 +1,7 @@
 import { pitchNumber } from "../input/tune.js";
 
 export interface PianoKey { midi: number; x: number; y: number }
-let found: Array<{ midi: number; element: Element; rest: string }> = [];
+let found: Array<{ midi: number; element: Element; rest: string; x: number; y: number }> = [];
 
 function everything(root: Document | ShadowRoot = document): Element[] {
   return [...root.querySelectorAll("*")].flatMap((element) => (element.shadowRoot ? [element, ...everything(element.shadowRoot)] : [element]));
@@ -124,7 +124,7 @@ export function findPianoKeys(): { keys: PianoKey[]; coveredBy?: string; canvas:
       const hit = document.elementFromPoint(x, y);
       const inside = hit && (element === hit || element.contains(hit) || element.shadowRoot?.contains(hit) || element.parentElement === hit || (hit.parentElement === element.parentElement && Math.abs(hit.getBoundingClientRect().x - rect.x) < 2));
       if (x > 0 && x < innerWidth && y > 0 && y < innerHeight && inside) {
-        found.push({ midi, element, rest: looks(element) });
+        found.push({ midi, element, rest: looks(element), x, y });
         result.push({ midi, x, y });
         break;
       }
@@ -143,6 +143,13 @@ function looks(element: Element): string {
 }
 
 /** Keys that currently look pressed, the only sign of success a page gives without listening to it. */
-export function pressedKeys(): { pressed: number[] } {
-  return { pressed: found.filter(({ element, rest }) => looks(element) !== rest).map(({ midi }) => midi) };
+export function pressedKeys(): { pressed: number[]; moved: boolean } {
+  // Adverts that load late push a page down. A key that is no longer where it was measured means
+  // the next touches would land on something else, perhaps on that advert.
+  const step = Math.max(1, Math.floor(found.length / 6));
+  const moved = found.filter((_key, index) => index % step === 0).some(({ element, x, y }) => {
+    const rect = element.getBoundingClientRect();
+    return Math.abs(rect.x + rect.width / 2 - x) > 3 || y < rect.y - 3 || y > rect.bottom + 3;
+  });
+  return { pressed: found.filter(({ element, rest }) => looks(element) !== rest).map(({ midi }) => midi), moved };
 }

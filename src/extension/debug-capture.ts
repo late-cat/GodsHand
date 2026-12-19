@@ -1,5 +1,7 @@
 import { auditTraffic, type Exchange } from "./traffic-audit.js";
 import { redactSecrets, redactUrl } from "../observation/redaction.js";
+import { readJson, saysItFailed } from "../observation/soft-failure.js";
+import { privateFields } from "../observation/safety.js";
 
 /** What one debugger connection needs; kept narrow so capture can be tested without Chrome. */
 export interface DebugTransport {
@@ -35,9 +37,11 @@ export interface FailedRequest {
   responseBody?: string;
 }
 
-interface TrackedRequest extends FailedRequest { startedAt: number; load: number }
+interface TrackedRequest extends FailedRequest { startedAt: number; load: number; json?: boolean }
 interface TabCapture {
   startedAt: string;
+  softChecks?: number;
+  exposed?: Map<string, string[]>;
   load: number;
   issues: DebugIssue[];
   requests: Map<string, TrackedRequest>;
@@ -126,6 +130,8 @@ function frames(stackTrace: unknown): string[] {
   while (lines.length < STACK_LINES) {
     for (const raw of Array.isArray(current.callFrames) ? current.callFrames : []) {
       const frame = record(raw);
+      // The recorder wraps fetch and console on localhost; the caller is the frame after it.
+      if (String(frame.url ?? "").startsWith("chrome-extension://")) continue;
       const at = location(frame.url, frame.lineNumber, frame.columnNumber);
       if (at && lines.length < STACK_LINES) lines.push(`${text(frame.functionName) ?? "(anonymous)"} (${at})`);
     }
@@ -223,6 +229,13 @@ export class DebugCapture {
     if (tab.hunting && (tab.hunting.pauses += 1) >= 100) void this.endHunt(tabId);
   }
 
+  /** What the page asked its own server for and got, on this load: the addresses worth asking again without a sign-in. */
+  public asked(tabId: number, origin: string): string[] {
+    const urls = (this.tabs.get(tabId)?.exchanges ?? []).filter(({ method, url, type, status }) => method === "GET" && status === 200 && ["Fetch", "XHR"].includes(type ?? "") && url.startsWith(`${origin}/`) && !/redacted/.test(url)).map(({ url }) => url);
+    const byPath = new Map(urls.map((url) => [url.split("?")[0], url]));
+    return [...byPath.values()].slice(-8);
+  }
+  public exposed(tabId: number): Array<[string, string[]]> { return [...this.tabs.get(tabId)?.exposed ?? []]; }
   public requests(tabId: number): string[] { return [...this.tabs.get(tabId)?.finished ?? []]; }
   public scriptUrl(tabId: number, scriptId: string): string | undefined { return this.tabs.get(tabId)?.scripts.get(scriptId); }
   /**
@@ -241,6 +254,19 @@ export class DebugCapture {
       if (last < since || Date.now() >= end + (leaving ? 5_000 : 0) || (!unanswered && Date.now() - last > 300)) return;
       await new Promise((resolve) => setTimeout(resolve, 60));
     }
+  }
+  /**
+   * A form or a link asks for its page within a few milliseconds of the click. When that
+   * happened, this waits for the new page, so the next step does not act on the old one.
+   */
+  public async arrived(tabId: number, since: number, limitMs = 8_000): Promise<boolean> {
+    const leaving = (): boolean => (this.tabs.get(tabId)?.leaving?.at ?? 0) >= since;
+    const started = Date.now();
+    const load = this.tabs.get(tabId)?.load;
+    while (!leaving() && this.tabs.get(tabId)?.load === load && Date.now() - started < 120) await new Promise((resolve) => setTimeout(resolve, 15));
+    if (!leaving() && this.tabs.get(tabId)?.load === load) return false;
+    while (leaving() && Date.now() - started < limitMs) await new Promise((resolve) => setTimeout(resolve, 30));
+    return true;
   }
   public setSite(tabId: number, site: string): void { const tab = this.tabs.get(tabId); if (tab && site) tab.site = site; }
   public dialog(tabId: number): { type: string; message: string } | undefined { return this.tabs.get(tabId)?.dialog; }
@@ -365,6 +391,8 @@ export class DebugCapture {
 
   private add(tab: TabCapture, issue: Omit<DebugIssue, "seq" | "count" | "at" | "load"> & { at?: number | undefined; load?: number }): void {
     const { at, load = tab.load, ...told } = issue;
+    // Browsers ask for this by themselves, and most pages in development have none.
+    if (/\/favicon\.ico(\?|$)/.test(`${told.where ?? ""} ${(told as { request?: FailedRequest }).request?.url ?? ""}`)) told.level = "info";
     const noise = this.outsider(tab, told as { where?: string; message: string; request?: FailedRequest });
     const rest = { ...told, ...(noise === undefined ? {} : { noise }) };
     const same = tab.issues.find((other) => other.load === load && other.kind === rest.kind && other.message === rest.message && other.where === rest.where);
@@ -461,6 +489,7 @@ export class DebugCapture {
     const request = tab.requests.get(String(params.requestId));
     const status = record(params.response).status;
     if (request && typeof status === "number") request.status = status;
+    if (request && /json/i.test(String(record(params.response).mimeType ?? ""))) request.json = true;
   }
 
   private onFailed(tab: TabCapture, params: Json): void {
@@ -490,6 +519,21 @@ export class DebugCapture {
         if (body && response.base64Encoded !== true) request.responseBody = clean(body, MAX_BODY);
       } catch { /* The body is optional detail; the status already identifies the failure. */ }
       this.addRequest(tab, request);
+    } else if (request.json && ["Fetch", "XHR"].includes(request.type ?? "") && Number(params.encodedDataLength ?? 0) < 20_000 && !isAdHost(request.url) && (tab.softChecks = (tab.softChecks ?? 0) + 1) <= 300) {
+      // "200 OK" with an answer that says it failed raises no error anywhere, so it is read here.
+      try {
+        const response = record(await this.transport.send(tabId, "Network.getResponseBody", { requestId: id }));
+        const json = response.base64Encoded === true ? undefined : readJson(text(response.body));
+        // Seen in passing: an answer that hands the browser something that sounds private.
+        const exposed = privateFields(json);
+        if (exposed.length > 0 && (tab.exposed ??= new Map()).size < 20) tab.exposed.set(`${request.method} ${request.url.split("?")[0]}`, exposed);
+        const said = saysItFailed(json);
+        if (said !== undefined) {
+          const { startedAt: _startedAt, load: _load, json: _json, ...told } = request;
+          this.add(tab, { kind: "network", level: "warning", load: request.load, message: clean(`${request.method} ${request.url} answered ${request.status ?? 200}, but its answer says it failed: ${said}. If the page went on as if it had worked, it does not check the answer`),
+            ...(request.startedBy?.[0] === undefined ? {} : { where: request.startedBy[0] }), request: { ...told, responseBody: clean(text(response.body) ?? "", MAX_BODY) } });
+        }
+      } catch { /* Only this check is missing then. */ }
     }
     tab.requests.delete(id);
   }
@@ -498,12 +542,12 @@ export class DebugCapture {
     tab.finished.push(`${outcome} ${request.method} ${request.url} (${request.type ?? "Other"}, ${Date.now() - request.startedAt}ms)`);
     if (tab.finished.length > 150) tab.finished.shift();
     if (isAdHost(request.url) || request.load !== tab.load) return;
-    tab.exchanges.push({ method: request.method, url: request.url, startedAt: request.startedAt, endedAt: Date.now(), ...(request.type === undefined ? {} : { type: request.type }), ...(request.startedBy?.[0] === undefined ? {} : { caller: request.startedBy[0] }) });
+    tab.exchanges.push({ method: request.method, url: request.url, startedAt: request.startedAt, endedAt: Date.now(), ...(request.status === undefined ? {} : { status: request.status }), ...(request.type === undefined ? {} : { type: request.type }), ...(request.startedBy?.[0] === undefined ? {} : { caller: request.startedBy[0] }) });
     if (tab.exchanges.length > 400) tab.exchanges.shift();
   }
 
   private addRequest(tab: TabCapture, tracked: TrackedRequest): void {
-    const { startedAt, load, ...request } = tracked;
+    const { startedAt, load, json: _json, ...request } = tracked;
     const caller = request.startedBy?.[0];
     this.add(tab, {
       kind: "network",

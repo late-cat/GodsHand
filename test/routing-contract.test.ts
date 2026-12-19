@@ -58,7 +58,7 @@ describe("God's Hand routing contract", () => {
       await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
       const { tools } = await client.listTools();
       expect(tools.map((tool) => tool.name).sort()).toEqual([
-        "computer_keys", "computer_volume", "page_break", "page_computer", "page_debug", "page_explore", "page_fetch", "page_inspect", "page_learn", "page_play", "page_read", "page_reload", "page_rewind", "page_steps", "page_tabs_list", "page_target_select", "page_watch", "page_write",
+        "computer_keys", "computer_volume", "page_break", "page_computer", "page_debug", "page_explore", "page_fetch", "page_inspect", "page_learn", "page_play", "page_read", "page_reload", "page_rewind", "page_safety", "page_steps", "page_tabs_list", "page_target_select", "page_watch", "page_write",
       ]);
       expect(JSON.stringify(tools).length).toBeLessThan(26_000);
       expect(client.getInstructions()!.length).toBeLessThan(2_400);

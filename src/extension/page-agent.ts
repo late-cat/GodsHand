@@ -9,6 +9,9 @@ import { asksToSignIn, readPageProblems } from "../observation/problems.js";
 import { fetchHere } from "../observation/fetch.js";
 import { hideGhost, showGhost } from "../observation/ghost.js";
 import { letUserPick } from "../observation/pick.js";
+import { writtenAt } from "./source-places.js";
+import { givenToAnotherToo, lookAtPage, openWithoutSignIn } from "../observation/safety.js";
+import { phoneProblems } from "../observation/phone.js";
 import type {
   ActionRequest,
   ActionResult,
@@ -211,6 +214,8 @@ function allElements(root: Document | ShadowRoot = document): Element[] {
 }
 
 const popups = new PopupWatch();
+/** The field a fill clicked into, to see afterwards whether the words arrived there. */
+let fillTarget: Element | undefined;
 
 /** For words that are not a control, such as a menu title that reacts to hovering. */
 function findText(wanted: string): { x: number; y: number; name: string } | undefined {
@@ -568,6 +573,52 @@ class PageAgentRuntime {
         else if (typeof x === "number" && typeof y === "number") showGhost(x, y, safeString(words, 80) ?? "", click === true);
         return {};
       }
+      case "written_at": {
+        const texts = isRecord(request.payload) && Array.isArray(request.payload.texts) ? request.payload.texts.slice(0, 60).map((words) => String(words).slice(0, 2_000)) : [];
+        return { places: Object.fromEntries(await writtenAt(texts, location.href)) };
+      }
+      case "fill_check": {
+        // Around typing: did the click land in a field, and did the words arrive there? Only yes or no leaves the page, never the value.
+        const { text: wanted = "", phase } = (isRecord(request.payload) ? request.payload : {}) as { text?: string; phase?: string };
+        const dialog = (inside: Element | null): string | undefined => {
+          const box = [...document.querySelectorAll<HTMLElement>("[role=dialog], [role=alertdialog], dialog[open]")].find((one) => one.getClientRects().length > 0 && !(inside && one.contains(inside) && isEditableElement(inside)));
+          return box && (box.getAttribute("aria-label") || box.querySelector("h1, h2, h3, [role=heading]")?.textContent || box.innerText || "a dialog").replace(/\s+/g, " ").trim().slice(0, 80);
+        };
+        if (phase === "dialog") {
+          // Asked when a control could not be used: is something open over the page, and how does one get rid of it?
+          const area = (one: Element): number => one.getBoundingClientRect().width * one.getBoundingClientRect().height;
+          const open = [...document.querySelectorAll<HTMLElement>("[role=dialog], [role=alertdialog], dialog[open]")].filter((one) => one.getClientRects().length > 0 && area(one) > 20_000);
+          // Of several, the one over the middle of the page is the one in the way; a banner at the edge is not.
+          const middle = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+          const box = open.find((one) => one.contains(middle)) ?? open.sort((a, b) => area(b) - area(a))[0];
+          const called = box && (box.getAttribute("aria-label") || box.querySelector("h1, h2, h3, [role=heading]")?.textContent || box.innerText || "a dialog").replace(/\s+/g, " ").trim().slice(0, 80);
+          return { arrived: true, cursorIn: "", ...(box ? { dialog: called, offers: [...box.querySelectorAll("button, [role=button], a[href]")].filter((one) => one.getClientRects().length > 0).map((one) => describeControl(one).name.slice(0, 40)).filter(Boolean).slice(0, 4) } : {}) };
+        }
+        if (phase === "before") {
+          let field = document.activeElement;
+          while (field?.shadowRoot?.activeElement) field = field.shadowRoot.activeElement;
+          const typable = field !== null && (isEditableElement(field) || field instanceof HTMLSelectElement || ["IFRAME", "FRAME"].includes(field.tagName));
+          fillTarget = typable && field !== null && !["IFRAME", "FRAME"].includes(field.tagName) ? field : undefined;
+          const covering = typable ? undefined : dialog(field);
+          // Editors that draw themselves take keys on an ordinary element, so only a clear obstacle counts.
+          return { arrived: typable || (covering === undefined && field !== null && field !== document.body), cursorIn: field && field !== document.body ? describeControl(field).name.slice(0, 60) : "", ...(covering ? { dialog: covering } : {}) };
+        }
+        const field = fillTarget?.isConnected ? fillTarget : undefined;
+        fillTarget = undefined;
+        const holds = field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement ? field.value : field instanceof HTMLElement && field.isContentEditable ? field.innerText : undefined;
+        const covering = dialog(field ?? null);
+        return { arrived: wanted === "" || holds === undefined || holds.trim() !== "", cursorIn: "", ...(covering ? { dialog: covering } : {}) };
+      }
+      case "phone_look":
+        return { problems: phoneProblems() };
+      case "another_look": {
+        const list = (value: unknown): string[] => (Array.isArray(value) ? value.map(String) : []);
+        return { findings: await givenToAnotherToo(list(isRecord(request.payload) ? request.payload.urls : []), list(isRecord(request.payload) ? request.payload.ownNow : [])) };
+      }
+      case "unsigned_look":
+        return { findings: await openWithoutSignIn(isRecord(request.payload) && Array.isArray(request.payload.urls) ? request.payload.urls.map(String) : []) };
+      case "safety_look":
+        return asRecord(await lookAtPage());
       case "pick": {
         const picked = await letUserPick(45_000);
         if (!picked) throw new AgentInputError("NOTHING_PICKED", "The user did not click anything on the page. Ask them to try again, or to describe it");

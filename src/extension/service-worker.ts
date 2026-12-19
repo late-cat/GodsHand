@@ -35,7 +35,8 @@ import { DebugCapture, isAdHost } from "./debug-capture.js";
 import { reloadIfUpdated } from "./self-update.js";
 import { listenToRecorders, readMoments, startLearning, stopLearning, syncRecorders } from "./recorder-host.js";
 import { tellStory } from "../observation/rewind.js";
-import { access, covered, denied, isBlocked, loadAccess, refuse, siteName } from "./access.js";
+import { cookieFindings, sortFindings, type SafetyFinding } from "../observation/safety.js";
+import { access, covered, denied, isBlocked, isOwnSite, loadAccess, refuse, siteName } from "./access.js";
 import { addAgentTab, cameFrom, forgetAgentTab, isAgentTab, openAgentTab } from "./agent-tabs.js";
 import { isLocalUrl, TabSessionManager } from "./session-manager.js";
 import { InputSequenceRunner, type InputContext } from "./input-runner.js";
@@ -165,6 +166,8 @@ const computer = new ComputerTool({
     if (!agent || navigatingTabs.has(tabId) || ("x" in at && !(await readSettings()).ghostCursor)) return;
     try { await scheduleAgentRequest(agent, "ghost", { ...at, words, click }); } catch { /* It is only for show. */ }
   },
+  arrived: (tabId, since) => debugCapture.arrived(tabId, since),
+  filled: async (tabId, phase, text, context) => await scheduleAgentRequest(await currentAgent(tabId, 0, context), "fill_check", { phase, text }, context) as unknown as { arrived: boolean; cursorIn: string; dialog?: string },
   waitFor: (tabId, request, context) => waitFor(tabId, request, context),
   openedTabs: (tabId, since) => adoptOpenedTabs(tabId, since),
   noteLink: async (tabId, at, context) => {
@@ -181,11 +184,12 @@ const computer = new ComputerTool({
     const [focus, problems, opened] = await Promise.all([
       scheduleAgentRequest(agent, "focus_info", {}, context), scheduleAgentRequest(agent, "page_problems", {}, context),
       scheduleAgentRequest(agent, "opened", {}, context).catch(() => ({})),
-    ]) as unknown as [{ kind: string; name: string }, { visibleErrors: Array<{ text: string }>; signIn?: string }, Record<string, unknown>];
+    ]) as unknown as [{ kind: string; name: string }, { visibleErrors: Array<{ text: string }>; signIn?: string; errorPage?: string }, Record<string, unknown>];
     return {
       title: (tab.title ?? "").slice(0, 120), url: redactUrl(tab.url ?? ""),
       ...opened,
       ...(problems.signIn ? { signIn: problems.signIn } : {}),
+      ...(problems.errorPage ? { errorPage: problems.errorPage } : {}),
       ...(focus.name ? { cursorIn: focus.name } : {}),
       ...(problems.visibleErrors.length ? { messages: problems.visibleErrors.slice(0, 4).map(({ text }) => text.slice(0, 160)) } : {}),
     };
@@ -763,6 +767,7 @@ function getDebuggerController(): DebuggerController {
   if (!chrome.debugger) throw new CdpInputError("CDP_PERMISSION_REQUIRED", "Chrome debugger permission is unavailable");
   debuggerController ??= new DebuggerController({ onEvent: (tabId, method, params) => {
     debugCapture.handle(tabId, method, params, siteOf);
+    if (method === "Fetch.requestPaused") void failOnPurpose(tabId, params);
     if (method === "Page.windowOpen" && params.userGesture === true && tabGate.isBusy(tabId)) windowOpens.set(tabId, (windowOpens.get(tabId) ?? 0) + 1);
     if (method === "Runtime.executionContextsCleared" && !findAgent(tabId, 0)) documentReplaced(tabId);
   }, onDetach: ({ tabId, reason, controllerInitiated }) => {
@@ -919,6 +924,108 @@ async function debugTarget(requestedTabId: number | undefined, context: RequestC
   return resolveSessionTab(requestedTabId, context);
 }
 
+/** Shows the page at the size of a phone for a moment, and says what breaks there. */
+async function phoneLook(tabId: number, context: RequestContext): Promise<Record<string, unknown>> {
+  const query = (method: string, params?: Record<string, unknown>): Promise<unknown> => getDebuggerController().query(tabId, method, params, inputOptions(context));
+  return tabGate.exclusive(tabId, async () => {
+    await query("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+    try {
+      // Pages rearrange themselves a moment after the size changes.
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      const agent = await currentAgent(tabId, 0, context);
+      const [{ problems }, layout] = await Promise.all([
+        scheduleAgentRequest(agent, "phone_look", {}, context) as Promise<unknown> as Promise<{ problems: string[] }>,
+        scheduleAgentRequest(agent, "audit", {}, context).then(({ silent }) => (silent as string[]).filter((problem) => /cut off|cannot be clicked|outside the screen/.test(problem)), () => [] as string[]),
+      ]);
+      const all = [...problems, ...layout].slice(0, 15);
+      return { size: "390 × 844, like a current iPhone", problems: all, ...(all.length === 0 ? { result: "Nothing breaks at this size" } : {}), note: "The page was shown at phone size for a second and is back to normal. This checks layout, not touch gestures" };
+    } finally { await query("Emulation.clearDeviceMetricsOverride").catch(() => undefined); }
+  });
+}
+
+/** How well this page protects its visitors, from what it serves. Nothing is tried out. */
+/** Which sign-in a site was last checked with, to tell a second account from the first one asking twice. */
+const checkedAs = new Map<string, string>();
+
+async function safetyOf(tabId: number, url: string, context: RequestContext, givenToAnother?: string[]): Promise<Record<string, unknown>> {
+  const https = url.startsWith("https:");
+  const findings: SafetyFinding[] = [];
+  const looked: string[] = [];
+  let signIn = false;
+  let account = "";
+  try {
+    const page = await scheduleAgentRequest(await currentAgent(tabId, 0, context), "safety_look", {}, context) as unknown as { findings: SafetyFinding[]; looked: string[] };
+    findings.push(...page.findings); looked.push(...page.looked);
+  } catch { /* The rest is still worth telling. */ }
+  try {
+    const { cookies } = await getDebuggerController().query(tabId, "Network.getCookies", { urls: [url] }, inputOptions(context)) as { cookies: Array<{ name: string; httpOnly?: boolean; secure?: boolean; sameSite?: string }> };
+    findings.push(...cookieFindings(cookies, https)); looked.push(`${cookies.length} cookies`);
+    const session = cookies.filter(({ name }) => /sess|sid\b|auth|token|jwt|login|remember/i.test(name));
+    signIn = session.length > 0;
+    account = session.map((cookie) => `${cookie.name}=${(cookie as { value?: string }).value ?? ""}`).sort().join(";");
+  } catch { /* Cookies stay unjudged. */ }
+  // On the user's own ground only: ask again, without the sign-in, for what the page was given with it.
+  const mine = isLocalUrl(url) || isOwnSite(url);
+  const signedIn = signIn || findings.some(({ what }) => /sign-in token is kept/.test(what));
+  let signInTried = "";
+  if (!mine) signInTried = ". Whether answers need a sign-in was not tried, because this site is not localhost and not listed under My sites in the settings";
+  else if (!signedIn) signInTried = ". Whether answers need a sign-in could not be tried: nobody is signed in here. Sign in, use the page a little, and ask again";
+  else {
+    const urls = debugCapture.asked(tabId, new URL(url).origin);
+    if (urls.length === 0) signInTried = ". Whether answers need a sign-in could not be tried yet: the page has asked its server for nothing since it was opened. Use the page a little and ask again";
+    else {
+      try {
+        const open = await scheduleAgentRequest(await currentAgent(tabId, 0, context), "unsigned_look", { urls }, context) as unknown as { findings: SafetyFinding[] };
+        findings.push(...open.findings); looked.push(`${urls.length} answers asked again without the sign-in`);
+      } catch { /* The rest is still worth telling. */ }
+    }
+  }
+  // The second of two accounts: does it get what the first one was given?
+  const site = (() => { try { return new URL(url).origin; } catch { return ""; } })();
+  const mineNow = mine && signedIn ? debugCapture.asked(tabId, site) : [];
+  if (givenToAnother !== undefined) {
+    if (!mine) throw Object.assign(new Error("Comparing two accounts asks the server for things, so it runs only on localhost and on sites listed under My sites in the Gods Hand settings"), { code: "LOCAL_ONLY" });
+    if (!signedIn) throw Object.assign(new Error("Nobody is signed in on this page. Sign in as the second user first"), { code: "NOT_SIGNED_IN" });
+    if (account !== "" && checkedAs.get(site) === account) throw Object.assign(new Error("This is still the same sign-in as in the first check. Sign out, sign in as a different user, use the page a little, then ask again"), { code: "SAME_ACCOUNT" });
+    try {
+      const other = await scheduleAgentRequest(await currentAgent(tabId, 0, context), "another_look", { urls: givenToAnother, ownNow: mineNow }, context) as unknown as { findings: SafetyFinding[] };
+      findings.push(...other.findings); looked.push(`${givenToAnother.length} things the first account was given, asked again as this one`);
+    } catch { /* The rest is still worth telling. */ }
+  } else if (account !== "") checkedAs.set(site, account);
+  if (checkedAs.size > 30) checkedAs.delete(checkedAs.keys().next().value!);
+  for (const [request, fields] of debugCapture.exposed(tabId)) findings.push({ level: "worth fixing", what: `${request.slice(0, 120)} hands the browser ${fields.length > 1 ? "fields" : "a field"} called ${fields.slice(0, 5).map((name) => `"${name}"`).join(", ")}`, fix: "If visitors should not see this, leave it out of the answer on the server" });
+  looked.push("answers seen so far");
+  const sorted = sortFindings(findings);
+  return {
+    findings: sorted, looked,
+    ...(sorted.length === 0 ? { result: "Nothing found by looking. That is not proof of safety" } : {}),
+    limits: `Only this one page was checked. Whether one signed-in user can reach another's data cannot be seen from one account${signInTried}${isLocalUrl(url) ? ". On localhost the headers come from the development server: check the deployed site too" : ""}`,
+    ...(mine ? { next: "page_break on this page also tests whether typed text becomes HTML and what the server gives away on bad input" } : {}),
+    // Kept by the caller between the two checks; these are addresses, not their content.
+    ...(givenToAnother === undefined && mineNow.length > 0 ? { given: mineNow } : {}),
+  };
+}
+
+/** The browser names a line of the built file; this adds the line the developer wrote, where a source map tells. */
+/** The page reads its own files: this worker is not allowed to fetch from websites. */
+async function writtenAt(texts: Array<string | undefined>, tabId: number, context: RequestContext): Promise<Map<string, string>> {
+  const wanted = texts.filter((words): words is string => typeof words === "string" && /https?:\/\/\S+:\d+:\d+/.test(words));
+  if (wanted.length === 0) return new Map();
+  const { places } = await scheduleAgentRequest(await currentAgent(tabId, 0, context), "written_at", { texts: wanted }, context) as { places?: Record<string, string> };
+  return new Map(Object.entries(places ?? {}));
+}
+
+async function nameSources(issues: Array<Record<string, unknown>>, tabId: number, context: RequestContext): Promise<void> {
+  const recent = issues.filter((issue) => issue.source === undefined).slice(0, 10);
+  const words = (issue: Record<string, unknown>): string[] => [String(issue.where ?? ""), String(issue.message ?? "").slice(0, 1_500), ...(Array.isArray(issue.stack) ? issue.stack.slice(0, 4).map(String) : [])];
+  const places = await writtenAt(recent.flatMap(words), tabId, context).catch(() => new Map<string, string>());
+  for (const issue of recent) {
+    const all = words(issue).join("\n");
+    const [first] = [...places].filter(([built]) => all.includes(built)).sort((a, b) => all.indexOf(a[0]) - all.indexOf(b[0]));
+    if (first) issue.source = first[1];
+  }
+}
+
 async function debugRead(payload: Phase5Payloads["debug_read"], context: RequestContext): Promise<Record<string, unknown>> {
   const tabId = await debugTarget(payload.tabId, context);
   const tab = await chrome.tabs.get(tabId);
@@ -949,16 +1056,21 @@ async function debugRead(payload: Phase5Payloads["debug_read"], context: Request
     page = { unavailable: errorMessage(error) };
   }
   const current = await chrome.tabs.get(tabId).catch(() => tab);
+  debugCapture.setSite(tabId, siteOf(current.url));
+  const read = debugCapture.read(tabId, payload);
+  await nameSources(Array.isArray(read.issues) ? read.issues as Array<Record<string, unknown>> : [], tabId, context);
   const wanted = new Set(payload.include ?? []);
   const hunting = wanted.has("caught") ? await debugCapture.hunt(tabId).catch(() => undefined) : undefined;
   const facts = wanted.has("storage") || wanted.has("performance")
     ? await currentAgent(tabId, 0, context).then((agent) => scheduleAgentRequest(agent, "page_facts", {}, context)).catch(() => ({} as Record<string, unknown>)) : {};
   return {
     tab: { tabId, title: (current.title ?? "").slice(0, 200), url: redactUrl(current.url ?? ""), status: current.status, userIsViewing: current.active },
-    ...(debugCapture.setSite(tabId, siteOf(current.url)), debugCapture.read(tabId, payload)),
+    ...read,
     ...(newIssue === undefined ? {} : { newIssueWhileWaiting: newIssue }),
     page,
     ...(hunting === false ? { caught: "Watching for a minute for errors that the page catches and hides. Do what goes wrong now, then call page_debug again with since" } : {}),
+    ...(wanted.has("phone") ? { phone: await phoneLook(tabId, context) } : {}),
+    ...(wanted.has("safety") ? { safety: await safetyOf(tabId, current.url ?? "", context, payload.givenToAnother) } : {}),
     ...(wanted.has("requests") ? { requests: debugCapture.requests(tabId) } : {}),
     ...(wanted.has("storage") ? { storage: facts.storage } : {}),
     ...(wanted.has("performance") ? { performance: facts.performance } : {}),
@@ -1120,6 +1232,11 @@ async function locateTarget(tabId: number, request: Phase5Payloads["computer"], 
   for (;;) {
     try { return await locateNow(tabId, request, kind, context); }
     catch (error) {
+      if (LATE.includes(errorCode(error)) && Date.now() >= until && ["NOT_ACTIONABLE", "TARGET_OCCLUDED"].includes(errorCode(error))) {
+        // "It cannot be clicked" leaves an agent guessing. Usually a dialog is open over the page: say which, and how it closes.
+        const { dialog, offers } = await currentAgent(tabId, 0, context).then((agent) => scheduleAgentRequest(agent, "fill_check", { phase: "dialog" }, context)).catch(() => ({})) as { dialog?: string; offers?: string[] };
+        if (dialog) throw Object.assign(new Error(`"${(request.target ?? request.ref ?? "It").slice(0, 50)}" cannot be used: a dialog is open over the page, "${dialog.slice(0, 70)}"${offers?.length ? `. It offers: ${offers.join(" | ")}` : ""}. Close or answer it first`.slice(0, 250)), { code: errorCode(error), inputMayHaveBeenDispatched: false });
+      }
       if (!LATE.includes(errorCode(error)) || Date.now() >= until) throw error;
       await new Promise((resolve) => setTimeout(resolve, 150));
     }
@@ -1286,7 +1403,10 @@ async function rewindPage(payload: Phase5Payloads["rewind"], context: RequestCon
   const tab = await chrome.tabs.get(tabId);
   const page = { tabId, title: (tab.title ?? "").slice(0, 200), url: redactUrl(tab.url ?? "") };
   if (!moments) return { ...page, status: "recording_started", note: "This page was not being recorded, so the past is not known. It is from now on: do what goes wrong, or ask the user to, then call this again. Localhost pages are recorded by themselves once reloaded" };
-  return { ...page, status: "ok", seconds, ...tellStory(moments, seconds, Date.now()), untrustedContent: true };
+  const now = Date.now();
+  const story = tellStory(moments, seconds, now);
+  const source = story.problem === undefined ? undefined : [...(await writtenAt([story.problem], tabId, context).catch(() => new Map<string, string>())).values()][0];
+  return { ...page, status: "ok", seconds, at: now, ...story, ...(source === undefined ? {} : { source }), untrustedContent: true };
 }
 
 async function learnTask(payload: Phase5Payloads["learn"], context: RequestContext): Promise<Record<string, unknown>> {
@@ -1307,7 +1427,11 @@ async function peekPage(payload: Phase5Payloads["peek"], context: RequestContext
     await arrived(tabId, 8_000);
   }
   const tab = await chrome.tabs.get(tabId);
+  // For a guard: what broke on the page since it last looked. The recorder is started if it was not there.
+  const now = Date.now();
+  const broke = payload.problems ? (await readMoments(tabId) ?? []).filter(({ at, kind }) => at > (payload.since ?? now) && (kind === "error" || kind === "failed")).slice(-5) : undefined;
   return {
+    ...(broke === undefined ? {} : { now, problems: broke.map(({ at, what }) => ({ at, what: what.slice(0, 300) })) }),
     tabId, title: (tab.title ?? "").slice(0, 100),
     ...(payload.url === undefined ? {} : { there: (tab.url ?? "").includes(payload.url) }),
     ...(payload.text === undefined ? {} : { shown: await textShown(tabId, payload.text, true, context) ?? null }),
@@ -1317,12 +1441,33 @@ async function peekPage(payload: Phase5Payloads["peek"], context: RequestContext
 /** Makes the network slow or cuts it, to see how the user's own page copes. */
 async function setNetwork(payload: Phase5Payloads["network"], context: RequestContext): Promise<Record<string, unknown>> {
   const tabId = await debugTarget(payload.tabId, context);
-  if (!isLocalUrl((await chrome.tabs.get(tabId)).url)) throw Object.assign(new Error("Only pages on this computer can be tested like this"), { code: "LOCAL_ONLY" });
+  const { url } = await chrome.tabs.get(tabId);
+  if (!isLocalUrl(url) && !isOwnSite(url)) throw Object.assign(new Error("This kind of test changes things, so it runs only on localhost and on sites the user listed under My sites in the Gods Hand settings. If this site is theirs, ask them to add it there"), { code: "LOCAL_ONLY", inputMayHaveBeenDispatched: false });
   await getDebuggerController().attach(tabId, inputOptions(context));
   await debugCapture.start(tabId);
-  const { speed } = payload;
+  const { speed, fail } = payload;
+  // One address of the user's own server is made to answer with an error, to see what the page does then.
+  if (fail !== undefined) {
+    failing.set(tabId, fail);
+    await getDebuggerController().query(tabId, "Fetch.enable", { patterns: [{ urlPattern: `*${fail.replace(/[*?\\]/g, "\\$&")}*`, requestStage: "Request" }] }, inputOptions(context));
+  } else if (failing.delete(tabId)) await getDebuggerController().query(tabId, "Fetch.disable", undefined, inputOptions(context)).catch(() => undefined);
   await getDebuggerController().query(tabId, "Network.emulateNetworkConditions", { offline: speed === "offline", latency: speed === "slow" ? 1_200 : 0, downloadThroughput: speed === "slow" ? 60_000 : -1, uploadThroughput: speed === "slow" ? 40_000 : -1 }, inputOptions(context));
-  return { tabId, status: "ok", speed };
+  return { tabId, status: "ok", speed, ...(fail === undefined ? {} : { failing: fail }) };
+}
+
+const failing = new Map<number, string>();
+/** Every request held back here must be let go one way or the other, or the page would hang. */
+async function failOnPurpose(tabId: number, params: Record<string, unknown>): Promise<void> {
+  const requestId = String(params.requestId);
+  const { url = "", method = "GET" } = (params.request ?? {}) as { url?: string; method?: string };
+  const wanted = failing.get(tabId);
+  const controller = getDebuggerController();
+  try {
+    if (wanted && url.includes(wanted) && method !== "OPTIONS") {
+      await controller.query(tabId, "Fetch.fulfillRequest", { requestId, responseCode: 500, responseHeaders: [{ name: "content-type", value: "application/json" }],
+        body: btoa(JSON.stringify({ error: "Made to fail on purpose by Gods Hand, to see what the page does when the server fails" })) });
+    } else await controller.query(tabId, "Fetch.continueRequest", { requestId });
+  } catch { /* The tab was closed or the debugger left; nothing is held then. */ }
 }
 
 /** Waits for words or an address. The page may load another document meanwhile, so it asks again each time. */
@@ -1460,13 +1605,23 @@ async function playTune(payload: Phase5Payloads["play_tune"], context: RequestCo
     return { agent: candidate, ...await Promise.race([answer, new Promise<Offer>((resolve) => setTimeout(() => resolve(none), candidate.frameId === 0 ? 5_000 : 2_000))]).catch(() => none) };
   }));
   offers.sort((a, b) => b.keys.length - a.keys.length);
-  const { agent, keys } = offers[0] ?? { agent: await currentAgent(tabId, 0, context), keys: [] as Offer["keys"] };
+  const { agent } = offers[0] ?? { agent: await currentAgent(tabId, 0, context) };
+  let keys = offers[0]?.keys ?? [];
   if (keys.length < 5) {
     const coveredBy = offers.find((offer) => offer.coveredBy)?.coveredBy;
     throw Object.assign(new Error(coveredBy ? `The piano is covered by "${coveredBy}". Close that first, then play again`
       : offers.some((offer) => offer.canvas) ? "This piano is drawn as a picture, so its keys cannot be found by name. Take a screenshot and use page_computer with action play and coordinates"
         : "No piano was found on this page. If it is further down or still loading, scroll to it and try again"), { code: coveredBy ? "PIANO_COVERED" : "PIANO_NOT_FOUND", inputMayHaveBeenDispatched: false });
   }
+  const look = async (): Promise<{ pressed: number[]; moved?: boolean }> => await scheduleAgentRequest(agent, "piano_pressed", {}, context) as unknown as { pressed: number[]; moved?: boolean };
+  // Pages with adverts keep shifting while they load. Keys are pressed only where they were just measured.
+  for (let attempt = 0; ; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    if (!(await look()).moved) break;
+    if (attempt >= 3) throw Object.assign(new Error("The page keeps moving the keys, as pages do while adverts load. Nothing was played. Wait a few seconds, or scroll so the instrument stays put, then play again"), { code: "PIANO_MOVING", inputMayHaveBeenDispatched: false });
+    keys = (await scheduleAgentRequest(agent, "piano_keys", {}, context) as unknown as Offer).keys;
+  }
+  if (keys.length < 5) throw Object.assign(new Error("The piano is no longer where it was. Take a screenshot and try again"), { code: "PIANO_NOT_FOUND", inputMayHaveBeenDispatched: false });
   if (agent.frameId !== 0) {
     const offset = await steadyFrameOffset(agent, context);
     for (const key of keys) { key.x += offset.x; key.y += offset.y; }
@@ -1476,15 +1631,24 @@ async function playTune(payload: Phase5Payloads["play_tune"], context: RequestCo
   const frames = heldKeys(strikes).map(({ at: time, held }) => ({ at: time, points: held.slice(-10).map((midi) => ({ id: midi, x: at.get(midi)!.x, y: at.get(midi)!.y })) }));
   const seen = new Set<number>();
   // Checked a few times early on, while keys are down; it must not disturb the timing.
-  const checks = new Set(frames.flatMap(({ points }, index) => (points.length > 0 ? [index] : [])).slice(0, 6));
+  const down = frames.flatMap(({ points }, index) => (points.length > 0 ? [index] : []));
+  // Early on to see keys go down, and now and then to see that they are still in place.
+  const checks = new Set([...down.slice(0, 6), ...down.filter((_frame, index) => index % 16 === 15)]);
+  const stop = new AbortController();
+  let movedAt: number | undefined;
   const { worstLateMs } = await tabGate.exclusive(tabId, () => getDebuggerController().touchTimeline(tabId, frames, {
-    ...inputOptions(context),
+    deadline: context.deadline, signal: AbortSignal.any([context.signal, stop.signal]),
     onFrame: async (index) => {
       if (!checks.has(index)) return;
       await new Promise((resolve) => setTimeout(resolve, 25));
-      for (const midi of (await scheduleAgentRequest(agent, "piano_pressed", {}, context) as unknown as { pressed: number[] }).pressed) seen.add(midi);
+      const { pressed, moved } = await look();
+      for (const midi of pressed) seen.add(midi);
+      if (moved && movedAt === undefined) { movedAt = frames[index]!.at; stop.abort(); }
     },
-  }));
+  })).catch((error: unknown) => {
+    if (movedAt === undefined) throw error;
+    throw Object.assign(new Error(`Stopped after ${Math.round(movedAt / 1_000)} of ${Math.round((frames.at(-1)?.at ?? 0) / 1_000)} seconds: the page moved the keys while playing, so the next notes would have hit something else, such as an advert. Take a screenshot, let the page settle, then play the rest`), { code: "PIANO_MOVED", inputMayHaveBeenDispatched: true });
+  });
   const confirmed = [...seen].some((midi) => strikes.some((strike) => strike.midi === midi));
   return {
     status: "ok", tabId, notes: strikes.length, seconds: Math.round((frames.at(-1)?.at ?? 0) / 100) / 10, confirmed,
@@ -1781,7 +1945,7 @@ async function connectToBroker(): Promise<void> {
         clientType: "extension",
         clientId: chrome.runtime.id,
         version: chrome.runtime.getManifest().version,
-        capabilities: ["phase1.ping", "phase2.observe", "phase3.act", "phase4.frames", "phase4.shadow-dom", "control.deadlines", "control.tabs", "control.input-sequence", "debug.read", "page.write", "page.play", "page.within", "page.find", "page.fetch", "page.wait", "debug.caught", "page.rewind", "page.learn", "page.peek", "page.network", "page.pick"],
+        capabilities: ["phase1.ping", "phase2.observe", "phase3.act", "phase4.frames", "phase4.shadow-dom", "control.deadlines", "control.tabs", "control.input-sequence", "debug.read", "page.write", "page.play", "page.within", "page.find", "page.fetch", "page.wait", "debug.caught", "page.rewind", "page.learn", "page.peek", "page.network", "page.pick", "page.fail", "debug.safety", "debug.phone", "page.guard", "debug.accounts"],
       });
       handshakeRequestId = hello.id;
       sendBridge(hello, candidate);
@@ -1985,7 +2149,7 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, respond) => {
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local") void syncRecorders().catch(() => undefined);
-  if (area !== "local" || !["autoLocalhost", "access", "on", "blockedSites"].some((key) => key in changes)) return;
+  if (area !== "local" || !["autoLocalhost", "access", "on", "blockedSites", "ownSites"].some((key) => key in changes)) return;
   void loadAccess().then(() => {
     // Off means now: stop what is running instead of letting it finish.
     if (access.mode === "all" && !access.on) cancelConnectedInput("SWITCHED_OFF");

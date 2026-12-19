@@ -1,6 +1,7 @@
 import { isSensitiveElement, redactPlainSecrets, redactUrl } from "../observation/redaction.js";
 import { describeControl, isEditableElement } from "../observation/semantic.js";
 import { trim, type Moment } from "../observation/rewind.js";
+import { errorPage, pageStatus } from "../observation/problems.js";
 
 /**
  * Remembers the last two minutes of a page, so "what just happened?" has an answer without
@@ -112,23 +113,54 @@ if (!world[KEY]?.alive()) {
   // What appears on the page, a few times a second at most.
   const fresh = new Set<string>();
   let due: ReturnType<typeof setTimeout> | undefined;
+  // The hard test types a tag that does nothing. If it turns up as a real element, typed text is treated as markup here.
+  const reported = new Set<string>();
+  const probed = (root: Element | Document): void => {
+    for (const element of [...(root instanceof Element && root.matches("[data-gh-probe]") ? [root] : []), ...root.querySelectorAll("[data-gh-probe]")]) {
+      const id = (element.getAttribute("data-gh-probe") ?? "").replace(/[^\w-]/g, "").slice(0, 20);
+      if (id && !reported.has(id)) { reported.add(id); add("shown", `(the typed text became part of the page as HTML: ${id})`); }
+    }
+  };
+  addEventListener("DOMContentLoaded", () => probed(document), { once: true });
+  let restyled = false;
   const watch = new MutationObserver((changes) => {
     for (const { type, target, addedNodes } of changes) {
+      // A menu that opens or a switch that flips changes no words, yet something did happen.
+      if (type === "attributes") { if (target !== badge && !(target instanceof HTMLElement && target.matches("html, body"))) restyled = true; continue; }
       for (const node of type === "characterData" ? [target] : addedNodes) {
+        if (node instanceof Element) probed(node);
         const parent = node.parentElement;
         if (fresh.size >= 6 || !parent || parent.closest("script, style, noscript, template, [contenteditable=true], textarea")) continue;
-        const text = node instanceof Element ? (node.matches("script, style, noscript, template") ? "" : node.textContent ?? "") : (parent.textContent ?? "");
+        // innerText keeps the breaks between blocks, so words of different boxes do not run together.
+        const text = node instanceof Element ? (node.matches("script, style, noscript, template") ? "" : (node as HTMLElement).innerText ?? node.textContent ?? "") : (parent.textContent ?? "");
         if (text.trim()) fresh.add(squash(text.slice(0, 1_000), 140));
       }
     }
-    due ??= setTimeout(() => { due = undefined; for (const text of fresh) add("shown", text); fresh.clear(); }, 250);
+    due ??= setTimeout(() => { due = undefined; for (const text of fresh) add("shown", text); if (restyled && fresh.size === 0) add("shown", "(a change of state or style, without new words)"); restyled = false; fresh.clear(); }, 250);
   });
-  const look = (): void => { watch.observe(document.documentElement, { childList: true, characterData: true, subtree: true }); };
+  const look = (): void => { watch.observe(document.documentElement, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["class", "hidden", "open", "disabled", "aria-expanded", "aria-checked", "aria-selected", "aria-pressed", "aria-hidden", "data-state"] }); };
   if (document.readyState === "loading") addEventListener("DOMContentLoaded", look, { once: true }); else look();
 
   // The next page picks the story up from here.
   addEventListener("pagehide", () => { void send({ type: "recorder-keep", moments }); });
-  add("page", `Opened ${redactUrl(location.href)}`);
+  // A form that loads a whole new page makes no request the page could see; the status of the page tells.
+  const status = pageStatus();
+  if (status !== undefined && status >= 400) add("failed", `Opened ${redactUrl(location.href)}, and the server answered ${status}`);
+  else add("page", `Opened ${redactUrl(location.href)}`);
+  addEventListener("DOMContentLoaded", () => {
+    if (status !== undefined && status >= 400) { add("shown", squash(document.querySelector("h1")?.textContent || document.title, 140)); return; }
+    const broken = errorPage();
+    if (broken) add("error", broken.replace(/^The page shows /, "The page opened with "));
+  }, { once: true });
+  addEventListener("submit", (event) => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement) || !event.isTrusted) return;
+    let where = form.action;
+    try { where = new URL(form.action, location.href).pathname; } catch { /* Shown as written. */ }
+    const line = `Sent the form: ${(form.method || "get").toUpperCase()} ${squash(where, 200)}`;
+    // Apps that send the form themselves stop the browser from doing it; then nothing was sent this way.
+    setTimeout(() => { if (!event.defaultPrevented) add("request", line); }, 0);
+  }, true);
   void send({ type: "recorder-hello" }).then((known) => {
     const { moments: earlier, learning: on } = (known ?? {}) as { moments?: Moment[]; learning?: boolean };
     if (Array.isArray(earlier)) moments = trim([...earlier, ...moments], Date.now());

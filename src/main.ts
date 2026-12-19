@@ -35,6 +35,8 @@ if (process.argv[2] === "setup" || process.argv[2] === "init") {
   const self = fileURLToPath(import.meta.url);
   const server = fromNpx ? npxCommand() : { command: process.execPath, args: [self] };
   await setup(process.argv[3], server, join(moduleDirectory, "../skills"), join(moduleDirectory, "extension"));
+} else if (process.argv[2] === "run") {
+  process.exit(await (await import("./run.js")).runCommand(process.argv.slice(3)));
 } else {
   await startServer();
 }

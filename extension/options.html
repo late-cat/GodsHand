@@ -53,6 +53,14 @@
         <p class="more"><small>The agent can't open, read or use these sites or anything under them. Good candidates are your bank, email and password manager.</small></p>
       </section>
 
+      <section><h2>My sites</h2>
+        <div class="panel">
+          <form class="row" id="own"><input type="text" id="ownSite" placeholder="For example myshop.com" aria-label="A site of your own" autocomplete="off" spellcheck="false"><button class="btn">Add</button></form>
+          <div id="owned"></div>
+        </div>
+        <p class="more"><small>Sites that are yours. Here, as on localhost, the agent may also test hard: press every button with odd input, make requests fail and slow the network, and it remembers the last two minutes. Such tests create real data, so a test copy of your site is the better place. Add only sites you own.</small></p>
+      </section>
+
       <section><h2>What your editor may do</h2>
         <div class="panel">
           <div class="row"><span><b>Read and debug pages</b><small>Page content, console errors and failed requests.</small></span><small>Always on</small></div>

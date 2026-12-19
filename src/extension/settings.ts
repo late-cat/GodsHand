@@ -5,6 +5,8 @@ export const DEFAULT_SETTINGS = {
   access: "all" as "all" | "chosen",
   on: false,
   blockedSites: [] as string[],
+  /** Sites the user says are their own. Only there, besides localhost, may an agent test in ways that change things. */
+  ownSites: [] as string[],
   autoLocalhost: true,
   controlEnabled: true,
   screenshotsEnabled: true,

@@ -71,6 +71,8 @@ async function refresh(): Promise<void> {
   for (const part of document.querySelectorAll<HTMLElement>("[data-mode]")) part.hidden = part.dataset.mode !== view.mode;
   for (const choice of document.querySelectorAll<HTMLInputElement>("input[name=access]")) choice.checked = choice.value === view.mode;
   element<HTMLInputElement>("on").checked = view.on;
+  const { ownSites } = await readSettings();
+  element("owned").replaceChildren(...ownSites.map((site) => row(site, "", "Remove", () => chrome.storage.local.set({ ownSites: ownSites.filter((name) => name !== site) }))));
   element("blocked").replaceChildren(...view.blocked.map((site) => row(site, "", "Allow", () => chrome.storage.local.set({ blockedSites: view.blocked.filter((name) => name !== site) }))));
   element("summary").textContent = all ? `${view.on ? "On" : "Off"}. ${view.connected ? "Connected to your editor." : "No editor is connected."}` : `${view.connected ? "Connected to your editor" : "No editor is connected"}. ${count === 0
     ? "Click the Gods Hand icon on a tab to switch it on." : `${count} ${count === 1 ? "tab is" : "tabs are"} switched on.`}`;
@@ -102,6 +104,14 @@ async function load(): Promise<void> {
   for (const choice of document.querySelectorAll<HTMLInputElement>("input[name=access]")) {
     choice.onchange = () => { void chrome.storage.local.set({ access: choice.value }).then(refresh).then(() => toast("Saved")); };
   }
+  element<HTMLFormElement>("own").onsubmit = (event) => {
+    event.preventDefault();
+    const field = element<HTMLInputElement>("ownSite");
+    const typed = field.value.trim();
+    const site = siteName(/^https?:\/\//i.test(typed) ? typed : `https://${typed}`);
+    if (!site || !site.includes(".")) { toast("Type a site such as myshop.com"); return; }
+    void readSettings().then(({ ownSites }) => chrome.storage.local.set({ ownSites: [...new Set([...ownSites, site])] })).then(refresh).then(() => { field.value = ""; toast(`${site} is listed as yours`); });
+  };
   element<HTMLFormElement>("block").onsubmit = (event) => {
     event.preventDefault();
     const field = element<HTMLInputElement>("blockSite");

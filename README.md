@@ -76,6 +76,10 @@ Anything you would do in a browser yourself. Some examples:
 |---|---|
 | Fix a broken page | The Save button does nothing on my open tab. Find out why and fix it. |
 | Find out what just broke | Something just went wrong on my localhost page. What happened? |
+| Get the line to fix | Why does saving fail? *(Start your server with `npx godshand run npm run dev` and the answer names the line in your code.)* |
+| Check your site's safety | Is my site safe? Check for leaked keys, weak settings, and whether one user can read another's data. |
+| See it on a phone | What breaks on a phone-sized screen? |
+| Be told when it breaks | Watch my localhost page and tell me the moment something breaks. |
 | Change what you point at | Make this bigger. *(Then click it on the page.)* |
 | Test your own page | Try to break my localhost page and list what fails. |
 | Repeat a chore | Watch me fill in the weekly report, then do it yourself next time. |
@@ -93,7 +97,9 @@ Mention Gods Hand in the first request, so the agent does not open a browser of 
 
 The agent sees what the browser sees while you use the page:
 
-- **Errors:** crashes with file and line, failed requests with the server's answer, blocked requests, and messages on screen.
+- **Errors:** crashes with the file and line you wrote (through source maps), failed requests with the server's answer, blocked requests, and messages on screen.
+- **The cause on your server:** start your server with `npx godshand run` in front of your usual command, for example `npx godshand run npm run dev`. It runs as always, and when a request fails the agent also gets what the server printed, the line in your own file, and the code around it. Nothing leaves your computer.
+- **Answers that only look fine:** a "200 OK" whose content says it failed, which the page then ignores.
 - **Errors your code hides:** exceptions that are caught and never shown.
 - **Problems without any error:** values such as NaN shown to users, buttons covered by something invisible, orders sent twice, old answers replacing new ones, unreadable or cut-off text, messages outside the screen, freezes and memory leaks.
 - **Why a control does not work:** what covers or disables it, its handlers, and the React, Vue or Svelte component behind it.
@@ -143,12 +149,13 @@ The server listens only on your own computer and accepts only this extension. Re
 
 | Tool | What it does |
 |---|---|
-| `page_debug` | Errors, failed requests with responses, and problems that raise no error. `waitMs` watches live |
-| `page_rewind` | What just happened: the last clicks, requests, errors and changes, with what broke and what led to it |
-| `page_break` | Tries to break your page on localhost with odd input, double clicks and a bad network, and gives the steps to repeat each fault |
+| `page_debug` | Errors with the line you wrote, failed requests with responses, and problems that raise no error. `waitMs` watches live. `include` adds a safety check of the page, or what breaks at phone size |
+| `page_rewind` | What just happened: the last clicks, requests, errors and changes, with what broke, what led to it, and what your server printed |
+| `page_safety` | How well your page protects its visitors and you: keys left in the page, weak sign-in cookies, missing protective headers, old libraries, data that answers without a sign-in, and, with two accounts, one user being handed another's data. Each finding comes with its fix |
+| `page_break` | Tries to break your own page with odd input, double clicks and a bad network. Finds buttons that do nothing, and saves that fail without telling the user. Gives the steps to repeat each fault |
 | `page_inspect` | Why a control misbehaves: what covers or disables it, its handlers, and its React, Vue or Svelte component. With `pick` you click the thing you mean |
 | `page_learn` | Watches you do a task once, then repeats it by name |
-| `page_watch` | Watches a tab and sends you a notification when something happens |
+| `page_watch` | Watches a tab and sends you a notification when something happens, or whenever your page breaks |
 | `page_computer` | Screenshot, click, fill, type, keys, scroll, drag, play timed notes, open and close tabs, navigate, dialogs, wait for words or an address. Takes a visible name, a ref or a coordinate |
 | `page_steps` | Up to 60 of those actions in one call. Stops at the first failure |
 | `page_explore` | Reads a feed or long page while scrolling, finds posts on a topic and puts the first on screen |

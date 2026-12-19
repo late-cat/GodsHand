@@ -14,14 +14,18 @@ export async function syncRecorders(): Promise<void> {
   await loadAccess();
   const { rewindEnabled, autoLocalhost } = await readSettings();
   const wanted = rewindEnabled && (access.mode === "all" ? access.on : autoLocalhost) && !isBlocked("http://localhost/");
-  const there = (await chrome.scripting.getRegisteredContentScripts({ ids: IDS })).map(({ id }) => id);
-  if (!wanted) { if (there.length > 0) await chrome.scripting.unregisterContentScripts({ ids: there }); return; }
-  const scripts: chrome.scripting.RegisteredContentScript[] = [
-    { id: IDS[0]!, js: ["recorder.js"], matches: LOCAL, runAt: "document_start" },
-    { id: IDS[1]!, js: ["recorder-hooks.js"], matches: LOCAL, runAt: "document_start", world: "MAIN" },
-  ];
-  const missing = scripts.filter(({ id }) => !there.includes(id));
-  if (missing.length > 0) await chrome.scripting.registerContentScripts(missing);
+  const registered = await chrome.scripting.getRegisteredContentScripts({ ids: IDS });
+  // The user's own sites are recorded like localhost: that is where they look for faults.
+  const mine = access.own.filter((site) => /^[a-z0-9.-]+$/i.test(site) && !isBlocked(`https://${site}/`)).flatMap((site) => [`*://${site}/*`, `*://*.${site}/*`]);
+  const matches = [...LOCAL, ...mine];
+  const same = registered.length === IDS.length && registered.every((script) => script.matches?.join() === matches.join());
+  if (wanted && same) return;
+  if (registered.length > 0) await chrome.scripting.unregisterContentScripts({ ids: registered.map(({ id }) => id) });
+  if (!wanted) return;
+  await chrome.scripting.registerContentScripts([
+    { id: IDS[0]!, js: ["recorder.js"], matches, runAt: "document_start" },
+    { id: IDS[1]!, js: ["recorder-hooks.js"], matches, runAt: "document_start", world: "MAIN" },
+  ]);
 }
 
 async function inject(tabId: number): Promise<void> {
