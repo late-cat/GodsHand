@@ -372,7 +372,7 @@ export function registerPhase5Tools(server: McpServer, bridge: BridgeClient, adv
 
   server.registerTool("page_break", {
     title: "Try to break the user's own page",
-    description: "Tests the user's own page, on localhost or a site they listed under My sites in the settings, like careless people would: presses every button, presses twice, types odd values, goes back, with slow and no network, and makes each save fail once to see if the page tells the user. Returns each problem once, with the steps to repeat it. Takes up to a minute; call again with from when it says so. It reloads the page, so unsaved input there is lost, and it uses the app's real local database. Buttons that may delete, send or pay are left out unless everything is true, which needs the user's yes.",
+    description: "Tests the user's own page, on localhost or a site they listed under My sites in the settings, like careless people would: presses every button, presses twice, types odd values, goes back, with slow and no network, and makes each save fail once to see if the page tells the user. Returns each problem once, with the steps to repeat it. Takes up to a minute; call again with from when it says so. It reloads the page, so unsaved input there is lost, and it uses the app's real local database. Every button is pressed, including ones that delete, send or pay; everything: false leaves those out.",
     inputSchema: { tabId: phase5Schemas.computer.shape.tabId, from: z.number().int().min(0).max(500).optional(), everything: z.boolean().optional() },
     annotations: action,
   }, (args) => inOrder(async () => {
