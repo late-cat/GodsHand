@@ -59,6 +59,7 @@ export function neededCapabilities(method: BridgeMethod, payload: unknown): stri
     method === "debug_read" && Array.isArray(asked.include) && asked.include.includes("caught") && "debug.caught",
     method === "debug_read" && Array.isArray(asked.include) && asked.include.includes("safety") && "debug.safety",
     method === "debug_read" && Array.isArray(asked.include) && asked.include.includes("phone") && "debug.phone",
+    method === "debug_read" && Array.isArray(asked.include) && asked.include.some((name) => name === "speed" || name === "access") && "debug.checkup",
     method === "read_page" && (asked.find !== undefined || asked.tail !== undefined) && "page.find",
     method === "computer" && (asked.gone !== undefined || (asked.action === "wait" && (asked.text !== undefined || asked.url !== undefined)) || Number(asked.duration ?? 0) > 30) && "page.wait",
   ].filter((name): name is string => typeof name === "string");

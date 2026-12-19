@@ -79,6 +79,8 @@ Anything you would do in a browser yourself. Some examples:
 | Get the line to fix | Why does saving fail? *(Start your server with `npx godshand run npm run dev` and the answer names the line in your code.)* |
 | Check your site's safety | Is my site safe? Check for leaked keys, weak settings, and whether one user can read another's data. |
 | See it on a phone | What breaks on a phone-sized screen? |
+| Find out why it is slow | Why is this page slow? |
+| Check who is shut out | Can people use this page with a keyboard or a screen reader? |
 | Be told when it breaks | Watch my localhost page and tell me the moment something breaks. |
 | Change what you point at | Make this bigger. *(Then click it on the page.)* |
 | Test your own page | Try to break my localhost page and list what fails. |
@@ -149,7 +151,7 @@ The server listens only on your own computer and accepts only this extension. Re
 
 | Tool | What it does |
 |---|---|
-| `page_debug` | Errors with the line you wrote, failed requests with responses, and problems that raise no error. `waitMs` watches live. `include` adds a safety check of the page, or what breaks at phone size |
+| `page_debug` | Errors with the line you wrote, failed requests with responses, and problems that raise no error. `waitMs` watches live. `include` adds why the page is slow, what shuts out keyboard and screen-reader users, or what breaks at phone size |
 | `page_rewind` | What just happened: the last clicks, requests, errors and changes, with what broke, what led to it, and what your server printed |
 | `page_safety` | How well your page protects its visitors and you: keys left in the page, weak sign-in cookies, missing protective headers, old libraries, data that answers without a sign-in, and, with two accounts, one user being handed another's data. Each finding comes with its fix |
 | `page_break` | Tries to break your own page with odd input, double clicks and a bad network. Finds buttons that do nothing, and saves that fail without telling the user. Gives the steps to repeat each fault |

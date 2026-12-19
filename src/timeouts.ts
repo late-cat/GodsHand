@@ -57,6 +57,8 @@ export const AGENT_REQUEST_TIMEOUTS = {
   unsigned_look: 8_000,
   another_look: 8_000,
   phone_look: 4_000,
+  speed_look: 3_000,
+  access_look: 5_000,
   fill_check: 1_500,
   pick: 50_000,
   nearby: 3_000,

@@ -68,7 +68,7 @@ If a result has `signIn`, ask the user to sign in on that tab, and go on when th
 
 **"Is my site safe?":** `page_safety` with `{}` on their page, best while they are signed in and have used the page a little. Report the findings, most serious first, with the fix for each, and say what it could not check (`limits`). On their own site, follow with `page_break`, which also finds typed text that becomes HTML. If the answer has `twoAccounts`, offer the user that check: they sign in as a different user on the same tab and use the page a little, then you call `page_safety` with `{"otherAccount": true}`. It tells whether the second user is handed what the first one was given.
 
-**"How does it look on a phone?":** `page_debug` with `{"include": ["phone"]}`.
+**"How does it look on a phone?", "Why is it slow?", "Is it accessible?":** `page_debug` with `{"include": ["phone"]}`, `["speed"]` or `["access"]`. For a full check-up of a page before it goes live: all three at once, then `page_safety`, then `page_break` on their own site.
 
 **"Tell me when my page breaks":** `page_watch` with `{"errors": true}`. Later, `{"action": "list"}` shows what it caught.
 

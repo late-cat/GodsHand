@@ -12,6 +12,8 @@ import { letUserPick } from "../observation/pick.js";
 import { writtenAt } from "./source-places.js";
 import { givenToAnotherToo, lookAtPage, openWithoutSignIn } from "../observation/safety.js";
 import { phoneProblems } from "../observation/phone.js";
+import { speedLook } from "../observation/speed.js";
+import { accessProblems } from "../observation/access.js";
 import type {
   ActionRequest,
   ActionResult,
@@ -609,6 +611,10 @@ class PageAgentRuntime {
         const covering = dialog(field ?? null);
         return { arrived: wanted === "" || holds === undefined || holds.trim() !== "", cursorIn: "", ...(covering ? { dialog: covering } : {}) };
       }
+      case "speed_look":
+        return asRecord(await speedLook());
+      case "access_look":
+        return { problems: accessProblems() };
       case "phone_look":
         return { problems: phoneProblems() };
       case "another_look": {

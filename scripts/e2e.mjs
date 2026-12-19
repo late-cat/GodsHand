@@ -174,6 +174,9 @@ const site = createServer((request, response) => {
   if (request.url.startsWith("/api/orders/")) { answer(response, who ? { id: Number(request.url.split("/").pop()), email: "asha@example.com", total: 480 } : { error: "sign in" }, who ? 200 : 401); return; }
   if (request.url === "/api/profile") { answer(response, who ? { name: `user ${who}` } : { error: "sign in" }, who ? 200 : 401); return; }
   if (request.url.startsWith("/api/notes/")) { const mine = request.url.endsWith(`/${who}`); answer(response, mine ? { notes: ["private"] } : { error: "not yours" }, mine ? 200 : 403); return; }
+  // A slow page that also shuts some people out: for the speed and accessibility check-ups.
+  if (request.url === "/sluggish") { html(`<!doctype html><html><head><meta name=viewport content="width=device-width, user-scalable=no"><title>Sluggish</title><script src="/late.js"></script></head><body><h2>Offers</h2><h4>Today</h4><img src="/logo-missing.png" width=20 height=20><button><svg width=16 height=16></svg></button><div onclick="1" style="cursor:pointer">Open details</div><div style="cursor:pointer" class=wrapper><input aria-label="Search"></div><p id=text>Welcome</p><script>fetch("/slow?speed"); setTimeout(() => { const banner = document.createElement("div"); banner.style.height = "300px"; banner.textContent = "Sale"; document.body.prepend(banner); }, 300)</script></body></html>`); return; }
+  if (request.url === "/late.js") { setTimeout(() => { response.writeHead(200, { "content-type": "text/javascript" }); response.end("window.late = 1;"); }, 600); return; }
   if (request.url === "/soft") { html(`<!doctype html><title>Soft</title><button onclick="fetch('/api/soft',{method:'POST'}).then(r=>r.json()).then(()=>{out.textContent='Saved!'})">Save profile</button> <button onclick="fetch('/api/fine').then(r=>r.json())">Load</button><p id=out></p>`); return; }
   if (request.url === "/api/soft") { answer(response, { success: false, error: "email already used" }); return; }
   if (request.url === "/api/fine") { answer(response, { data: [1, 2], error: null, errors: [] }); return; }
@@ -1273,6 +1276,20 @@ try {
     assert.match(said, /serious: GET \/api\/orders\/7 was given to the first account, and this second account gets it too \(fields: "id", "email", "total"\)/, said);
     assert.ok(!/api\/notes\/1|api\/profile/.test(said), `what is checked properly, or shared, was reported: ${said}`);
     assert.ok(!JSON.stringify(second).includes("asha@example.com") && !JSON.stringify(second).includes("user-2-secret"), "content or a sign-in left the page");
+    await go("close_tab");
+  });
+  await check("says why a page is slow, and what shuts out keyboard and screen-reader users", async () => {
+    await go("open_tab", { url: `${origin}/sluggish`, screenshot: false }); await sleep(1_200);
+    const { speed, access } = await agent.call("page_debug", { include: ["speed", "access"] });
+    const slow = speed.findings.join("\n");
+    assert.match(slow, /1 script holds back the first paint until loaded: \/late\.js \(\d+ms\)/, slow);
+    assert.match(slow, /The page jumps while it loads/);
+    assert.ok(speed.timings.contentReadyMs >= 500 && speed.timings.requests >= 2, JSON.stringify(speed.timings));
+    const shut = access.problems.join("\n");
+    for (const expected of [/does not say which language/, /1 image has no alt text.*logo-missing\.png/, /1 control has no name.*button/, /1 thing that reacts to a click cannot be reached with the keyboard: div/, /no <h1>/, /skip a level \(an h2 is followed by an h4\)/, /Zooming is switched off/]) assert.match(shut, expected);
+    await go("navigate", { url: `${origin}/article`, screenshot: false });
+    const fine = await agent.call("page_debug", { include: ["speed"] });
+    assert.deepEqual(fine.speed.findings, [], JSON.stringify(fine.speed));
     await go("close_tab");
   });
   await check("notices an answer that says 200 OK and that it failed, which the page ignores", async () => {

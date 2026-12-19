@@ -28,7 +28,7 @@ export const phase5Schemas = {
     since: z.number().int().nonnegative().optional(),
     waitMs: z.number().int().min(0).max(45_000).optional(),
     includeLogs: z.boolean().optional(),
-    include: z.array(z.enum(["requests", "storage", "performance", "caught", "safety", "phone"])).max(6).optional(),
+    include: z.array(z.enum(["requests", "storage", "performance", "caught", "safety", "phone", "speed", "access"])).max(8).optional(),
     limit: z.number().int().min(1).max(100).optional(),
     /** For the safety check: addresses another account was given, to see whether this one gets them too. */
     givenToAnother: z.array(z.string().min(1).max(2_048)).max(12).optional(),

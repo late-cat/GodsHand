@@ -924,6 +924,12 @@ async function debugTarget(requestedTabId: number | undefined, context: RequestC
   return resolveSessionTab(requestedTabId, context);
 }
 
+/** One look from inside the page, for the check-ups that need nothing else. */
+async function lookWith(tabId: number, method: "speed_look" | "access_look", context: RequestContext): Promise<Record<string, unknown>> {
+  try { return await scheduleAgentRequest(await currentAgent(tabId, 0, context), method, {}, context); }
+  catch (error) { return { unavailable: errorMessage(error) }; }
+}
+
 /** Shows the page at the size of a phone for a moment, and says what breaks there. */
 async function phoneLook(tabId: number, context: RequestContext): Promise<Record<string, unknown>> {
   const query = (method: string, params?: Record<string, unknown>): Promise<unknown> => getDebuggerController().query(tabId, method, params, inputOptions(context));
@@ -1070,6 +1076,13 @@ async function debugRead(payload: Phase5Payloads["debug_read"], context: Request
     page,
     ...(hunting === false ? { caught: "Watching for a minute for errors that the page catches and hides. Do what goes wrong now, then call page_debug again with since" } : {}),
     ...(wanted.has("phone") ? { phone: await phoneLook(tabId, context) } : {}),
+    ...(wanted.has("speed") ? { speed: await lookWith(tabId, "speed_look", context).then(({ timings, findings, development }) => ({ timings, findings, ...(development ? { development } : {}), ...((findings as string[] | undefined)?.length ? {} : { result: "Nothing slow was measured on this load" }), note: "Measured on this computer and this load. Reload with page_reload first for a clean measurement" })) } : {}),
+    ...(wanted.has("access") ? { access: await lookWith(tabId, "access_look", context).then(async ({ problems }) => {
+      // Two more that the page audit already knows: unreadable text and fields without a label.
+      const also = await currentAgent(tabId, 0, context).then((agent) => scheduleAgentRequest(agent, "audit", {}, context)).then(({ silent }) => (silent as string[]).filter((problem) => /almost invisible|has no label/.test(problem)), () => [] as string[]);
+      const all = [...(problems as string[] | undefined ?? []), ...also].slice(0, 15);
+      return { problems: all, ...(all.length === 0 ? { result: "Nothing found by these checks" } : {}), note: "These are the faults a program can see. Whether the page makes sense read aloud needs a person" };
+    }) } : {}),
     ...(wanted.has("safety") ? { safety: await safetyOf(tabId, current.url ?? "", context, payload.givenToAnother) } : {}),
     ...(wanted.has("requests") ? { requests: debugCapture.requests(tabId) } : {}),
     ...(wanted.has("storage") ? { storage: facts.storage } : {}),
@@ -1945,7 +1958,7 @@ async function connectToBroker(): Promise<void> {
         clientType: "extension",
         clientId: chrome.runtime.id,
         version: chrome.runtime.getManifest().version,
-        capabilities: ["phase1.ping", "phase2.observe", "phase3.act", "phase4.frames", "phase4.shadow-dom", "control.deadlines", "control.tabs", "control.input-sequence", "debug.read", "page.write", "page.play", "page.within", "page.find", "page.fetch", "page.wait", "debug.caught", "page.rewind", "page.learn", "page.peek", "page.network", "page.pick", "page.fail", "debug.safety", "debug.phone", "page.guard", "debug.accounts"],
+        capabilities: ["phase1.ping", "phase2.observe", "phase3.act", "phase4.frames", "phase4.shadow-dom", "control.deadlines", "control.tabs", "control.input-sequence", "debug.read", "page.write", "page.play", "page.within", "page.find", "page.fetch", "page.wait", "debug.caught", "page.rewind", "page.learn", "page.peek", "page.network", "page.pick", "page.fail", "debug.safety", "debug.phone", "page.guard", "debug.accounts", "debug.checkup"],
       });
       handshakeRequestId = hello.id;
       sendBridge(hello, candidate);
